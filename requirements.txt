@@ -1,6 +1,4 @@
-ikpy==3.4.2
-matplotlib==3.10.9
 mediapipe==0.10.35
 numpy==2.2.6
 opencv-python==4.13.0.92
-pybullet==3.2.7
+scipy==1.15.3

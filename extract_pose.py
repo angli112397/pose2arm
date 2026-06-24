@@ -5,36 +5,41 @@ Deliberately uses the VIDEO running mode (`detect_for_video`, fed real frame
 timestamps from the source file) rather than the IMAGE mode looped frame by
 frame: VIDEO mode enables MediaPipe's own cross-frame tracking, which is
 where most of the "is this jittery" difference between MediaPipe and a
-per-frame detector (e.g. YOLO-pose) comes from. See PandaIK/Retargeter for
-the rest of the pipeline -- this module only produces raw landmark arrays.
+per-frame detector (e.g. YOLO-pose) comes from. See retarget.py/openarm_live.py
+for the rest of the pipeline -- this module only produces raw landmark arrays.
 """
 import argparse
 import os
+from pathlib import Path
 
 import cv2
 import numpy as np
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.core.base_options import BaseOptions
 
-_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+from pose_constants import LANDMARK, NUM_HAND_LANDMARKS, NUM_POSE_LANDMARKS, POSE_CONNECTIONS
+
+_HERE = Path(__file__).resolve().parent
+_MODEL_DIR_CANDIDATES = [
+    _HERE / "models",
+    _HERE.parent / "models",
+    Path.cwd() / "models",
+]
+
+
+def _model_path(filename):
+    for model_dir in _MODEL_DIR_CANDIDATES:
+        path = model_dir / filename
+        if path.exists():
+            return str(path)
+    return str(_MODEL_DIR_CANDIDATES[0] / filename)
+
+
 # heavy, not lite: this project processes pre-recorded video offline, so the
 # heavy model's ~3x slower inference doesn't matter, and it measurably
-# reduces frame-to-frame jitter (2.13 vs 2.95 deg/frame RMS on a real test
-# clip -- see FAILURE_MODES.md #7) for free.
-POSE_MODEL_PATH = os.path.join(_MODEL_DIR, "pose_landmarker_heavy.task")
-HAND_MODEL_PATH = os.path.join(_MODEL_DIR, "hand_landmarker.task")
-
-NUM_POSE_LANDMARKS = 33
-NUM_HAND_LANDMARKS = 21
-
-# MediaPipe Pose landmark indices we actually use downstream.
-LANDMARK = {
-    "LEFT_SHOULDER": 11, "RIGHT_SHOULDER": 12,
-    "LEFT_ELBOW": 13, "RIGHT_ELBOW": 14,
-    "LEFT_WRIST": 15, "RIGHT_WRIST": 16,
-    "LEFT_HIP": 23, "RIGHT_HIP": 24,
-}
-
+# reduces frame-to-frame jitter on real clips; see FAILURE_MODES.md.
+POSE_MODEL_PATH = _model_path("pose_landmarker_heavy.task")
+HAND_MODEL_PATH = _model_path("hand_landmarker.task")
 
 def _make_pose_landmarker(model_path=POSE_MODEL_PATH):
     options = vision.PoseLandmarkerOptions(
@@ -67,7 +72,7 @@ def extract_from_video(video_path, with_hands=False):
                 carries population-level anatomical proportions as an implicit prior --
                 empirically ~80% less frame-to-frame jitter than deriving the same
                 geometry from the normalized "pose" field, with zero added latency
-                (same forward pass, different output head). See FAILURE_MODES.md #7.
+                (same forward pass, different output head). See FAILURE_MODES.md.
       - "pose_present": (T,) bool, False on frames where no person was detected
       - "hands"/"hands_present" (only if with_hands=True): same shape idea, (T, 2, 21, 3)
         with up to 2 hands; absent hands are filled with NaN.
@@ -138,14 +143,6 @@ def _to_mp_image(frame_bgr):
     return mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
 
 
-# Skeleton connections drawn by the overlay video, body-only (enough to
-# visually sanity-check that landmarks track the real joints).
-_POSE_CONNECTIONS = [
-    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
-    (11, 23), (12, 24), (23, 24),
-]
-
-
 def write_overlay_video(video_path, pose_array, pose_present, fps, out_path):
     cap = cv2.VideoCapture(video_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -160,7 +157,7 @@ def write_overlay_video(video_path, pose_array, pose_present, fps, out_path):
         if frame_idx < len(pose_present) and pose_present[frame_idx]:
             lm = pose_array[frame_idx]
             pts = [(int(x * width), int(y * height)) for x, y, _, _ in lm]
-            for a, b in _POSE_CONNECTIONS:
+            for a, b in POSE_CONNECTIONS:
                 cv2.line(frame, pts[a], pts[b], (0, 255, 0), 2)
             for x, y in pts:
                 cv2.circle(frame, (x, y), 3, (0, 0, 255), -1)

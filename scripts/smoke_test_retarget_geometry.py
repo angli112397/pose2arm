@@ -15,12 +15,25 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from retarget import Retargeter, compute_arm_frame, compute_body_frame, to_body_frame
+from retarget import OPENARM_BODY_TO_ROBOT, Retargeter, compute_arm_frame, compute_body_frame, to_body_frame
 
 L_SH, R_SH = np.array([-0.2, 1.4, 0.0]), np.array([0.2, 1.4, 0.0])
 L_HIP, R_HIP = np.array([-0.15, 0.9, 0.0]), np.array([0.15, 0.9, 0.0])
 origin, R_body = compute_body_frame(L_SH, R_SH, L_HIP, R_HIP)
 assert np.allclose(R_body.T @ R_body, np.eye(3), atol=1e-9), "body frame is not orthonormal"
+
+assert np.allclose(OPENARM_BODY_TO_ROBOT @ np.array([1.0, 0.0, 0.0]), [0.0, -1.0, 0.0]), (
+    "human/body right must map to robot -Y"
+)
+assert np.allclose(OPENARM_BODY_TO_ROBOT @ np.array([-1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]), (
+    "human/body left must map to robot +Y"
+)
+assert np.allclose(OPENARM_BODY_TO_ROBOT @ np.array([0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]), (
+    "human/body up must map to robot +Z"
+)
+assert np.allclose(OPENARM_BODY_TO_ROBOT @ np.array([0.0, 0.0, -1.0]), [1.0, 0.0, 0.0]), (
+    "human forward must map to robot +X"
+)
 
 # Straight arm pointing forward from the right shoulder.
 S = to_body_frame(R_SH, origin, R_body)

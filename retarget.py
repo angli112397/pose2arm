@@ -11,7 +11,7 @@ Two stages, deliberately kept separate:
    prior from training, which empirically cuts frame-to-frame jitter by
    ~80% before any temporal filtering is even applied, with zero added
    latency. `stabilize_root` applies a light residual filter on top of that
-   already-much-cleaner signal. See FAILURE_MODES.md #7 for the full
+   already-much-cleaner signal. See FAILURE_MODES.md for the full
    investigation, including two heavier approaches (aggressive temporal
    filtering, Kabsch/Procrustes rigid-template fitting) that were tried and
    superseded by this once the real fix -- the input data source -- was found.
@@ -28,12 +28,12 @@ Two stages, deliberately kept separate:
    retargeting scheme (e.g. SEW-Mimic-style swing/twist decomposition) -- noted
    as a documented simplification, not implemented here.
 """
-import argparse
+from dataclasses import dataclass
 
 import numpy as np
 
-from extract_pose import LANDMARK
-from ik_solver import PandaIK
+from pose_constants import LANDMARK
+from ik_solver import OpenArmIK
 from smoothing import one_euro_sequence
 
 # Light residual filter, not the primary jitter fix (see module docstring).
@@ -43,7 +43,7 @@ from smoothing import one_euro_sequence
 # assumes a stable "rest" baseline exists in a short prefix -- on two real
 # clips with normal scene content (a person posing, then moving dynamically)
 # the calibrated value swung by >10x depending on which frames happened to
-# be included (see FAILURE_MODES.md #7), because how much smoothing a clip
+# be included (see FAILURE_MODES.md), because how much smoothing a clip
 # "needs" depends on what the person is doing in that window, not on a
 # fixed noise property the way arm length or shoulder width is. MediaPipe's
 # own legacy smoothing calculator (RelativeVelocityFilter) makes the same
@@ -83,12 +83,56 @@ ARM_BETA = 0.0
 # normal instead of dividing by ~0.
 _DEGENERATE_CROSS_NORM = 1e-4
 
+# Body frame columns from compute_body_frame:
+#   +body_x: human left shoulder -> right shoulder
+#   +body_y: hip midpoint -> shoulder midpoint
+#   +body_z: derived chest-normal axis from cross(body_x, body_y)
+#
+# Gazebo/OpenArm display convention:
+#   +robot_x: robot face/front
+#   -robot_y: robot's right side, +robot_y: robot's left side
+#   +robot_z: up
+#
+# MediaPipe pose_world chest depth sign makes human forward motion appear along
+# -body_z in our torso frame. Therefore:
+#   human forward  (-body_z) -> +robot_x
+#   human right    (+body_x) -> -robot_y
+#   human left     (-body_x) -> +robot_y
+#   human up       (+body_y) -> +robot_z
+OPENARM_BODY_TO_ROBOT = np.array([
+    [0.0, 0.0, -1.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+])
+
+
+def openarm_body_to_robot_for_side(side):
+    body_to_robot = np.array(OPENARM_BODY_TO_ROBOT, dtype=float)
+    side = side.lower()
+    if side not in {"left", "right"}:
+        raise ValueError(f"unknown OpenArm side {side!r}")
+    return body_to_robot
+
+OPENARM_ARM_LENGTH = 0.455
+OPENARM_ANCHOR = np.zeros(3, dtype=float)
+
 
 def _normalize(v):
     n = np.linalg.norm(v)
     if n < 1e-9:
         raise ValueError("cannot normalize a near-zero vector")
     return v / n
+
+
+@dataclass
+class PoseTarget:
+    upper_dir: np.ndarray
+    forearm_dir: np.ndarray
+    wrist_dir: np.ndarray
+    arm_plane: np.ndarray
+    elbow_angle: float
+    wrist_position: np.ndarray
+    orientation: np.ndarray
 
 
 def compute_body_frame(left_shoulder, right_shoulder, left_hip, right_hip):
@@ -118,7 +162,7 @@ def frame_angular_jitter_deg(R_sequence):
     """RMS frame-to-frame rotation angle (degrees) of a sequence of body-frame
     rotation matrices -- quantifies how much the derived frame itself wobbles,
     independent of any actual arm motion. Diagnostic only, not used by the
-    retargeting math itself; see FAILURE_MODES.md #7 for what it's measuring."""
+    retargeting math itself; see FAILURE_MODES.md for context."""
     deltas = []
     for t in range(1, len(R_sequence)):
         relative = R_sequence[t - 1].T @ R_sequence[t]
@@ -187,9 +231,10 @@ class Retargeter:
     end-effector targets, auto-calibrating the human-arm -> robot-arm scale
     from the first valid frames instead of hardcoding a magic number."""
 
-    def __init__(self, robot_arm_length=0.55, robot_anchor=np.array([0.3, 0.0, 0.5])):
+    def __init__(self, robot_arm_length=0.455, robot_anchor=None, body_to_robot=None):
         self.robot_arm_length = robot_arm_length
-        self.robot_anchor = np.asarray(robot_anchor, dtype=float)
+        self.robot_anchor = np.zeros(3, dtype=float) if robot_anchor is None else np.asarray(robot_anchor, dtype=float)
+        self.body_to_robot = OPENARM_BODY_TO_ROBOT if body_to_robot is None else np.asarray(body_to_robot, dtype=float)
         self.scale = None
         self._prev_normal = None
 
@@ -211,8 +256,30 @@ class Retargeter:
         R, elbow_angle, wrist_relative, normal = compute_arm_frame(shoulder, elbow, wrist, self._prev_normal)
         self._prev_normal = normal
 
-        target_position = self.robot_anchor + self.scale * wrist_relative
-        return target_position, R, elbow_angle
+        target_position = self.robot_anchor + self.scale * (self.body_to_robot @ wrist_relative)
+        target_R = self.body_to_robot @ R
+        return target_position, target_R, elbow_angle
+
+    def frame_to_pose_target(self, shoulder, elbow, wrist):
+        if self.scale is None:
+            raise RuntimeError("call calibrate() with a few representative frames first")
+
+        R, elbow_angle, wrist_relative, normal = compute_arm_frame(shoulder, elbow, wrist, self._prev_normal)
+        self._prev_normal = normal
+
+        upper = elbow - shoulder
+        forearm = wrist - elbow
+        wrist_dir = wrist - shoulder
+        target_position = self.robot_anchor + self.scale * (self.body_to_robot @ wrist_relative)
+        return PoseTarget(
+            upper_dir=self.body_to_robot @ _normalize(upper),
+            forearm_dir=self.body_to_robot @ _normalize(forearm),
+            wrist_dir=self.body_to_robot @ _normalize(wrist_dir),
+            arm_plane=self.body_to_robot @ _normalize(normal),
+            elbow_angle=elbow_angle,
+            wrist_position=target_position,
+            orientation=self.body_to_robot @ R,
+        )
 
 
 def _fill_holds(present):
@@ -230,7 +297,8 @@ def _fill_holds(present):
 
 
 def run_pipeline(keypoints_npz, smoothing=True, side="right", smoothing_stage="keypoints",
-                  robot_arm_length=0.55, freq=None, verbose=True):
+                  robot_arm_length=OPENARM_ARM_LENGTH, robot_anchor=OPENARM_ANCHOR,
+                  freq=None, verbose=True):
     """Runs body-frame conversion -> (optional keypoint smoothing) -> geometric
     retargeting -> IK -> (optional joint-angle smoothing) over an entire
     extract_pose.py keypoint sequence. Returns a dict ready to np.savez:
@@ -238,6 +306,8 @@ def run_pipeline(keypoints_npz, smoothing=True, side="right", smoothing_stage="k
 
     Reads from the "pose_world" field (metric, GHUM-trained world landmarks),
     not "pose" (normalized image coordinates) -- see module docstring."""
+    body_to_robot = openarm_body_to_robot_for_side(side)
+
     data = np.load(keypoints_npz)
     pose, present, fps = data["pose_world"], data["pose_present"], float(data["fps"])
     if freq is None:
@@ -275,16 +345,23 @@ def run_pipeline(keypoints_npz, smoothing=True, side="right", smoothing_stage="k
         stacked = one_euro_sequence(stacked, freq, min_cutoff=ARM_MIN_CUTOFF, beta=ARM_BETA)
         body_S, body_E, body_W = stacked[:, 0:3], stacked[:, 3:6], stacked[:, 6:9]
 
-    rt = Retargeter(robot_arm_length=robot_arm_length)
+    rt = Retargeter(
+        robot_arm_length=robot_arm_length,
+        robot_anchor=robot_anchor,
+        body_to_robot=body_to_robot,
+    )
     n_calib = max(1, min(10, int(valid_mask.sum())))
     calib_frames = [(body_S[t], body_E[t], body_W[t]) for t in range(len(pose)) if valid_mask[t]][:n_calib]
     rt.calibrate(calib_frames)
 
-    ik = PandaIK()
+    ik = OpenArmIK(side=side)
     targets, joint_angles, ee_positions = [], [], []
+    pose_metrics = []
     for t in range(len(pose)):
-        target_pos, target_R, _ = rt.frame_to_target(body_S[t], body_E[t], body_W[t])
-        angles = ik.solve(target_pos, target_orientation=target_R)
+        pose_target = rt.frame_to_pose_target(body_S[t], body_E[t], body_W[t])
+        target_pos = pose_target.wrist_position
+        angles = ik.solve_pose_likeness(pose_target)
+        pose_metrics.append(_pose_likeness_metrics(ik.forward_points(angles), pose_target))
         ee_pos, _ = ik.forward_kinematics(angles)
         targets.append(target_pos)
         joint_angles.append(angles)
@@ -295,25 +372,35 @@ def run_pipeline(keypoints_npz, smoothing=True, side="right", smoothing_stage="k
         joint_angles = one_euro_sequence(joint_angles, freq, min_cutoff=ARM_MIN_CUTOFF, beta=ARM_BETA)
         ee_positions = np.array([ik.forward_kinematics(q)[0] for q in joint_angles])
 
-    return {"joint_angles": joint_angles, "ee_positions": ee_positions, "target_positions": targets, "fps": fps}
+    out = {
+        "joint_angles": joint_angles,
+        "ee_positions": ee_positions,
+        "target_positions": targets,
+        "fps": fps,
+        "robot": "openarm",
+        "ik_mode": "pose_likeness",
+    }
+    if pose_metrics:
+        for key in pose_metrics[0]:
+            out[key] = np.array([m[key] for m in pose_metrics], dtype=float)
+    return out
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--keypoints", required=True, help="npz from extract_pose.py")
-    parser.add_argument("--no-smoothing", action="store_true",
-                         help="disable arm keypoint/joint-angle smoothing (on by default -- "
-                              "94%%+ jerk reduction measured with no real downside for this project's goals)")
-    parser.add_argument("--smoothing-stage", choices=["keypoints", "joint_angles"], default="keypoints")
-    parser.add_argument("--side", choices=["left", "right"], default="right")
-    parser.add_argument("--output", required=True)
-    args = parser.parse_args()
-
-    result = run_pipeline(args.keypoints, smoothing=not args.no_smoothing,
-                           side=args.side, smoothing_stage=args.smoothing_stage)
-    np.savez(args.output, **result)
-    print(f"wrote {args.output} ({len(result['joint_angles'])} frames)")
+def _cosine_error(a, b):
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    an = np.linalg.norm(a)
+    bn = np.linalg.norm(b)
+    if an < 1e-9 or bn < 1e-9:
+        return 0.0
+    return float(0.5 - 0.5 * np.dot(a, b) / (an * bn))
 
 
-if __name__ == "__main__":
-    main()
+def _pose_likeness_metrics(points, pose_target):
+    return {
+        "upper_dir_error": _cosine_error(points["upper_dir"], pose_target.upper_dir),
+        "forearm_dir_error": _cosine_error(points["forearm_dir"], pose_target.forearm_dir),
+        "wrist_dir_error": _cosine_error(points["wrist_dir"], pose_target.wrist_dir),
+        "arm_plane_error": _cosine_error(points["arm_plane"], pose_target.arm_plane),
+        "elbow_angle_error": abs(points["elbow_angle"] - pose_target.elbow_angle),
+    }

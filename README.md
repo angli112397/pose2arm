@@ -1,135 +1,158 @@
 # pose2arm
 
-Video of a human arm -> MediaPipe pose keypoints -> geometric retargeting ->
-IK -> a Franka Panda arm moving the same way, in PyBullet. Built as a
-companion to [tarantula](https://github.com/angli112397/tarantula) (RL/control-
-focused) to cover the vision-integration side of the same portfolio.
+Real-time video demo for mapping MediaPipe human arm landmarks onto a
+simplified dual OpenArm v2.0 model in ROS2 Humble + Gazebo Ignition/gz.
 
 ```text
-video file (recorded, not live camera)
-  -> MediaPipe PoseLandmarker (heavy), VIDEO running mode (extract_pose.py)
-     -- reads pose_world_landmarks (metric, GHUM-trained), not normalized pose_landmarks
-  -> torso-local body frame + shoulder/elbow/wrist geometry (retarget.py)
-  -> One Euro Filter smoothing (smoothing.py)
-  -> ikpy inverse kinematics for a Franka Panda chain (ik_solver.py)
-  -> PyBullet headless rendering (sim_arm.py)
-  -> quantified raw-vs-smoothed comparison (evaluate.py)
+video frame
+  -> MediaPipe PoseLandmarker VIDEO mode
+  -> live pose_world skeleton overlay
+  -> torso-local shoulder/elbow/wrist geometry
+  -> One Euro smoothing
+  -> pose-likeness OpenArm IK
+  -> /left_forward_position_controller/commands
+  -> /right_forward_position_controller/commands
+  -> Gazebo dual-arm display model
 ```
 
-## Status
+The project direction is live retargeting. Precomputed `.npz` files are kept
+only for debugging and smoke tests, not for the presentation path.
 
-Tested end to end on real clips (currently `videos/sample.mp4`, ~29s,
-1280x720@24fps): MediaPipe detected a pose on 100% of frames. The body-frame
-construction had a real, large problem on real footage -- see
-`FAILURE_MODES.md` #7 -- traced to using the wrong MediaPipe output
-(normalized landmarks instead of the metric, GHUM-trained world landmarks)
-and fixed at the source, not papered over with extra filtering. Same section
-also covers why the residual smoothing filter's parameters are fixed
-constants rather than calibrated per-video (tried, found unstable across two
-different real clips, root-caused, dropped). Synthetic keypoints
-(`scripts/make_synthetic_keypoints.py`) remain useful for fast iteration
-without re-running MediaPipe, but real footage is what actually validates
-this pipeline.
+## Retargeting Baseline
 
-```bash
-source venv/bin/activate
-python3 extract_pose.py --input videos/<your_clip>.mp4 --output data/keypoints.npz \
-    --overlay-video out/overlay_check.mp4
-python3 scripts/view_pose_and_frame.py --input videos/<your_clip>.mp4  # live GUI check
+The current baseline optimizes robot posture similarity instead of hand-only
+endpoint error:
+
+```text
+minimize over q:
+  upper-arm direction error
++ forearm direction error
++ wrist semantic direction error
++ arm-plane direction error
++ clipped elbow-angle error
++ temporal smoothness
++ home-pose and soft joint-limit penalties
 ```
+
+The elbow target is clipped before the optimizer sees it because the simplified
+OpenArm chain cannot physically represent a fully straight human elbow without
+running near a joint-limit/singularity branch.
+
+## Coordinate Convention
+
+`retarget.compute_body_frame()` defines the human torso frame:
+
+- `+body_x`: left shoulder to right shoulder
+- `+body_y`: hip midpoint to shoulder midpoint
+- `+body_z`: torso normal from `cross(body_x, body_y)`
+
+The Gazebo display frame is:
+
+- `+robot_x`: robot front/face
+- `-robot_y`: robot right side
+- `+robot_y`: robot left side
+- `+robot_z`: up
+
+The body-to-robot map is fixed for both arms:
+
+```python
+OPENARM_BODY_TO_ROBOT = [
+    [ 0, 0, -1],
+    [-1, 0,  0],
+    [ 0, 1,  0],
+]
+```
+
+So human forward maps to robot `+X`, human right maps to robot `-Y`, human left
+maps to robot `+Y`, and up maps to robot `+Z`. Do not add an extra left-arm
+flip in retargeting; the OpenArm left arm is already reflected in URDF joint
+geometry.
+
+## OpenArm Model
+
+`gazebo_openarm/urdf/openarm_dual_arm_gazebo.urdf.xacro` keeps:
+
+- OpenArm v2.0 left/right arm joint origins, axes, limits, velocities, inertials,
+  and arm meshes.
+- Official bimanual base mount spacing: left `y=+0.031 m`, right `y=-0.031 m`.
+- Left arm visual reflection matching the upstream preset.
+- Positive collision mesh scales for Gazebo/DART compatibility; upstream
+  reflected collision scales are intentionally not copied because DART rejects
+  negative collision mesh scale.
+- Simplified torso/head display geometry and no gripper/hand.
+
+`scripts/smoke_test_openarm_model.py` expands the xacro and checks the joint
+geometry against the local upstream OpenArm description when available.
 
 ## Setup
 
 ```bash
-python3 -m venv venv  # or: pip install --user virtualenv && python3 -m virtualenv venv
+python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
 mkdir -p models
 curl -s -o models/pose_landmarker_heavy.task \
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task"
-curl -s -o models/hand_landmarker.task \
-  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 ```
 
-`heavy`, not `lite`: this project processes pre-recorded video offline, so
-the ~3x slower inference doesn't matter, and it measurably reduces jitter
-(see `FAILURE_MODES.md` #7).
+Build with one worker:
 
-## Reproduce (full chain)
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --parallel-workers 1 --executor sequential
+source install/setup.bash
+```
+
+## Run
+
+Terminal 1:
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch pose2arm openarm_gazebo.launch.py gui:=true
+```
+
+Terminal 2:
 
 ```bash
 source venv/bin/activate
-
-python3 extract_pose.py --input videos/raw_demo.mp4 --output data/keypoints.npz \
-    --overlay-video out/overlay_check.mp4
-
-python3 retarget.py --keypoints data/keypoints.npz --no-smoothing \
-    --output data/joint_angles_raw.npz
-python3 retarget.py --keypoints data/keypoints.npz \
-    --output data/joint_angles_smoothed.npz
-
-python3 sim_arm.py --joint-angles data/joint_angles_raw.npz --output out/demo_raw.mp4
-python3 sim_arm.py --joint-angles data/joint_angles_smoothed.npz --output out/demo_smoothed.mp4
-
-python3 evaluate.py --raw data/joint_angles_raw.npz --smoothed data/joint_angles_smoothed.npz \
-    --output-csv out/metrics.csv --output-fig out/jerk_comparison.png
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 run pose2arm view_pose_and_frame.py \
+  --input videos/sample_0p25x_24fps.mp4 \
+  --publish-gazebo
 ```
 
-Arm smoothing is on by default (pass `--no-smoothing` to compare against
-raw, as the reproduce commands above do) -- ~95% jerk reduction for an
-acceptable lag cost, on every clip tested, left no real reason to keep it
-opt-in. There's only one smoothing algorithm in this project (One Euro
-Filter); `--no-smoothing` is a toggle, not a choice between algorithms.
-`--smoothing-stage {keypoints,joint_angles}` (default `keypoints`) is still
-a real choice -- see `FAILURE_MODES.md` #2 for why it changes what the
-tracking-error number even means. Torso-frame stabilization (reading
-`pose_world` + a light residual filter) is not a flag at all -- it's just
-how `run_pipeline` works; see `FAILURE_MODES.md` #7 for what else was tried
-there, and #9 for why the arm filter ended up with different constants
-(`ARM_MIN_CUTOFF`/`ARM_BETA`) than the root filter despite using the same
-underlying One Euro Filter code.
+Useful remaining flags:
 
-## Smoke tests (no video required)
+- `--side right|left|both`: default is `both`.
+- `--speed N`: playback/control speed multiplier.
+- `--headless --max-frames N`: run without opening the video window.
+- `--output out/demo.mp4`: save the skeleton overlay while running.
+
+## Smoke Tests
 
 ```bash
 source venv/bin/activate
-python3 scripts/smoke_test_retarget_geometry.py
+python3 -m py_compile extract_pose.py ik_solver.py openarm_common.py openarm_live.py pose_constants.py retarget.py smoothing.py scripts/*.py
 python3 smoothing.py
-python3 scripts/smoke_test_sim_ik.py
-python3 scripts/make_synthetic_keypoints.py  # then re-run the "Reproduce" commands above on it
+python3 scripts/smoke_test_retarget_geometry.py
+python3 scripts/smoke_test_openarm_ik.py
+
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+python3 scripts/smoke_test_openarm_model.py
+colcon build --symlink-install --parallel-workers 1 --executor sequential
 ```
 
-## Design notes
+## Current Limits
 
-- **Use `pose_world_landmarks`, not `pose_landmarks`, for any geometry**:
-  MediaPipe's Tasks API returns both per frame. World landmarks are metric
-  (meters, hip-centered) and BlazePose's world-landmark head was trained by
-  fitting Google's GHUM statistical body model to 2D annotations -- a
-  population-level anatomical prior the normalized output doesn't have.
-  Switching to it cut body-frame jitter 81% with zero added latency, before
-  any filtering of our own. Two heavier fixes (aggressive temporal
-  filtering, Kabsch/Procrustes rigid-template fitting) were tried first and
-  are documented but removed from the code once this was found -- see
-  `FAILURE_MODES.md` #7.
-- **Retargeting is geometric, not coordinate-copy**: the IK target orientation
-  comes from the shoulder/elbow/wrist vectors via cross product + Gram-Schmidt
-  (`retarget.compute_arm_frame`), not from pasting the wrist position straight
-  onto the end effector. Elbow flexion angle is computed and reported as a
-  diagnostic but does not drive a robot joint directly -- a 7-DOF arm's elbow
-  configuration is resolved by IK's nullspace, not pinned from 3 keypoints.
-- **Kinematic visualization, not a controller**: `sim_arm.py` uses
-  `resetJointState` (instant pose set), not motor/torque control. Right
-  tradeoff for "does the retargeted motion look correct"; would need a real
-  controller before driving hardware.
-- **ikpy and PyBullet are cross-validated** to agree on forward kinematics
-  for the Panda chain to ~1e-8 m (`scripts/smoke_test_sim_ik.py`) by using the
-  same end-effector frame (`panda_leftfinger`, fingers pinned at 0) on both
-  sides -- see `FAILURE_MODES.md` #6.
-- **No ROS2/MoveIt2 here on purpose**: tarantula already demonstrates that
-  stack; this project deliberately uses a different, lighter one (PyBullet +
-  ikpy, pure Python) for both faster iteration and portfolio breadth.
-
-See `FAILURE_MODES.md` for the specific failure modes found (and one real
-bug caught: ikpy's IK solver silently fails to converge from an all-zero
-seed).
+- The baseline is not SEW-Mimic's full closed-form solver; it is a numerical
+  pose-likeness IK matched to the current OpenArm display model.
+- MediaPipe pose_world landmarks are good enough for the current demo, but the
+  project still needs camera-time tests after moving from video files to live
+  camera input.
+- The simplified Gazebo torso is only a presentation body; the arm kinematics
+  are the part intentionally matched to OpenArm v2.0.

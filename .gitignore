@@ -1,6 +1,10 @@
 venv/
 __pycache__/
+**/__pycache__/
 *.pyc
+build/
+install/
+log/
 models/*.task
 videos/*.mp4
 data/*

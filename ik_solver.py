@@ -1,65 +1,211 @@
-"""IK solving for the Panda arm via ikpy, kept independent of the simulator backend.
-
-Links in the ikpy chain: [0] fixed base, [1..7] panda_joint1..7 (the only
-IK-active links), [8] panda_joint8 (fixed), [9] panda_hand_joint (fixed),
-[10] panda_finger_joint1. ikpy resolves panda_hand's three-way branch (left
-finger / right finger / grasptarget) by walking into the first child it
-finds in the URDF, panda_finger_joint1 -> panda_leftfinger. We keep that as
-the canonical end-effector frame (finger pinned at 0 on both the ikpy and
-PyBullet side) instead of fighting ikpy's branch selection: the few-cm
-offset from the true hand center is immaterial for this retargeting demo,
-and using the identical frame in both libraries makes the ikpy/PyBullet
-cross-validation exact rather than approximate (see sim_arm.EE_LINK_INDEX).
-"""
-import os
+"""OpenArm pose-likeness IK, independent of the Gazebo runtime."""
 
 import numpy as np
-import pybullet_data
-from ikpy.chain import Chain
+from scipy.optimize import least_squares
 
-PANDA_URDF = os.path.join(pybullet_data.getDataPath(), "franka_panda", "panda.urdf")
-ACTIVE_MASK = [False, True, True, True, True, True, True, True, False, False, False]
+from openarm_common import joint_limits_for_side
+
 NUM_ARM_JOINTS = 7
+RIGHT_OPENARM_JOINT_ORIGINS = np.array([
+    [0.0, -0.0625, 0.0],
+    [0.0, -0.0600000000000001, 0.0],
+    [0.0, 0.0, -0.0662500000000008],
+    [0.0, 0.0, -0.15375],
+    [0.0, 0.0, -0.0955000000000005],
+    [0.0, 0.0, -0.120499999999998],
+    [0.0, 0.0, 0.0],
+], dtype=float)
+LEFT_OPENARM_JOINT_ORIGINS = np.array([
+    [0.0, 0.0625, 0.0],
+    [0.0, 0.0600000000000001, 0.0],
+    [0.0, 0.0, -0.0662500000000008],
+    [0.0, 0.0, -0.15375],
+    [0.0, 0.0, -0.0955000000000005],
+    [0.0, 0.0, -0.120499999999998],
+    [0.0, 0.0, 0.0],
+], dtype=float)
+RIGHT_OPENARM_JOINT_AXES = np.array([
+    [0.0, -1.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, 1.0, 0.0],
+    [1.0, 0.0, 0.0],
+], dtype=float)
+LEFT_OPENARM_JOINT_AXES = np.array([
+    [0.0, 1.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, -1.0, 0.0],
+    [1.0, 0.0, 0.0],
+], dtype=float)
+OPENARM_JOINT_ORIGINS = RIGHT_OPENARM_JOINT_ORIGINS
+OPENARM_JOINT_AXES = RIGHT_OPENARM_JOINT_AXES
+OPENARM_TOOL_TRANSLATION = np.array([0.0205, 0.0, 0.0], dtype=float)
+OPENARM_ELBOW_JOINT_INDEX = 3  # zero-based joint4 origin, visually closest to the OpenArm elbow.
+POSE_LIKENESS_MAX_ELBOW_ANGLE = np.deg2rad(140.0)
+POSE_LIKENESS_LIMIT_MARGIN = np.deg2rad(15.0)
 
-# All-zero is a singular seed for this chain: ikpy's SLSQP solver gets stuck
-# at it and silently returns the input unchanged instead of converging.
-# Always warm-start from a bent-elbow home pose (or the previous frame's
-# solution) instead.
-HOME_SEED = np.array([0.0, -0.3, 0.0, -1.6, 0.0, 1.2, 0.0])
+# All-zero is close to a straight-arm singular branch. Always warm-start from
+# a bent-elbow home pose, or from the previous frame's solution.
+RIGHT_OPENARM_HOME_SEED = np.array([0.0, 0.6, 0.0, 0.9, 0.0, 0.0, 0.0])
+LEFT_OPENARM_HOME_SEED = np.array([0.0, -0.6, 0.0, 0.9, 0.0, 0.0, 0.0])
+OPENARM_HOME_SEED = RIGHT_OPENARM_HOME_SEED
 
 
-def build_chain():
-    return Chain.from_urdf_file(PANDA_URDF, base_elements=["panda_link0"], active_links_mask=ACTIVE_MASK)
+def _joint_metadata_for_side(side):
+    side = side.lower()
+    if side == "right":
+        return RIGHT_OPENARM_JOINT_ORIGINS, RIGHT_OPENARM_JOINT_AXES, joint_limits_for_side(side)
+    if side == "left":
+        return LEFT_OPENARM_JOINT_ORIGINS, LEFT_OPENARM_JOINT_AXES, joint_limits_for_side(side)
+    raise ValueError(f"unknown OpenArm side {side!r}")
 
 
-class PandaIK:
-    def __init__(self):
-        self.chain = build_chain()
+def _rotation_matrix(axis, angle):
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / max(np.linalg.norm(axis), 1e-12)
+    x, y, z = axis
+    c = np.cos(angle)
+    s = np.sin(angle)
+    C = 1.0 - c
+    return np.array([
+        [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+        [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+        [z * x * C - y * s, z * y * C + x * s, c + z * z * C],
+    ], dtype=float)
+
+
+def _unit(v):
+    n = np.linalg.norm(v)
+    if n < 1e-9:
+        return None
+    return v / n
+
+
+def _cosine_vector_residual(actual, target):
+    actual_u = _unit(actual)
+    target_u = _unit(target)
+    if actual_u is None or target_u is None:
+        return np.zeros(3)
+    return actual_u - target_u
+
+
+def _angle_between(a, b):
+    au = _unit(a)
+    bu = _unit(b)
+    if au is None or bu is None:
+        return 0.0
+    return float(np.arccos(np.clip(np.dot(au, bu), -1.0, 1.0)))
+
+
+def _joint_limit_margin_residual(q, limits, margin=POSE_LIKENESS_LIMIT_MARGIN):
+    q = np.asarray(q, dtype=float)
+    limits = np.asarray(limits, dtype=float)
+    lower_margin = q - limits[:, 0]
+    upper_margin = limits[:, 1] - q
+    lower = np.maximum(0.0, margin - lower_margin) / margin
+    upper = np.maximum(0.0, margin - upper_margin) / margin
+    return np.concatenate([lower, upper])
+
+
+class OpenArmIK:
+    """Pose-likeness IK for one Gazebo OpenArm arm.
+
+    Coordinates are relative to the side-specific OpenArm base link. The
+    Gazebo xacro mounts those true OpenArm base frames to the simplified
+    display body.
+    """
+
+    def __init__(self, side="right"):
+        self.side = side.lower()
+        self.joint_origins, self.joint_axes, self.joint_limits = _joint_metadata_for_side(self.side)
+        self.home_seed = LEFT_OPENARM_HOME_SEED if self.side == "left" else RIGHT_OPENARM_HOME_SEED
         self._last_solution = None
 
-    def solve(self, target_position, target_orientation=None):
-        """Solve IK for a target end-effector position (and optional 3x3 orientation),
-        warm-started from the previous frame's solution for both temporal continuity
-        and to avoid the all-zero singularity."""
-        full_seed = np.zeros(len(self.chain.links))
-        seed = self._last_solution if self._last_solution is not None else HOME_SEED
-        full_seed[1:1 + NUM_ARM_JOINTS] = seed
+    def solve_pose_likeness(self, pose_target, weights=None, max_nfev=80):
+        weights = {
+            "upper_dir": 20.0,
+            "forearm_dir": 30.0,
+            "arm_plane": 10.0,
+            "elbow_angle": 8.0,
+            "wrist_dir": 5.0,
+            "smooth": 1.0,
+            "home": 0.05,
+            "limit_margin": 6.0,
+            **(weights or {}),
+        }
+        seed = self._last_solution if self._last_solution is not None else self.home_seed
+        seed = np.clip(seed, self.joint_limits[:, 0], self.joint_limits[:, 1])
+        target_elbow_angle = min(float(pose_target.elbow_angle), POSE_LIKENESS_MAX_ELBOW_ANGLE)
 
-        if target_orientation is not None:
-            full = self.chain.inverse_kinematics(
-                target_position, target_orientation, orientation_mode="all",
-                initial_position=full_seed)
-        else:
-            full = self.chain.inverse_kinematics(target_position, initial_position=full_seed)
+        def residual(q):
+            points = self.forward_points(q)
+            parts = [
+                np.sqrt(weights["upper_dir"]) * _cosine_vector_residual(points["upper_dir"], pose_target.upper_dir),
+                np.sqrt(weights["forearm_dir"]) * _cosine_vector_residual(points["forearm_dir"], pose_target.forearm_dir),
+                np.sqrt(weights["wrist_dir"]) * _cosine_vector_residual(points["wrist_dir"], pose_target.wrist_dir),
+                np.sqrt(weights["arm_plane"]) * _cosine_vector_residual(points["arm_plane"], pose_target.arm_plane),
+                np.array([np.sqrt(weights["elbow_angle"]) * (points["elbow_angle"] - target_elbow_angle)]),
+                np.sqrt(weights["smooth"]) * (q - seed),
+                np.sqrt(weights["home"]) * (q - self.home_seed),
+                np.sqrt(weights["limit_margin"]) * _joint_limit_margin_residual(q, self.joint_limits),
+            ]
+            return np.concatenate(parts)
 
-        self._last_solution = np.array(full[1:1 + NUM_ARM_JOINTS])
+        result = least_squares(
+            residual,
+            seed,
+            bounds=(self.joint_limits[:, 0], self.joint_limits[:, 1]),
+            max_nfev=max_nfev,
+            ftol=1e-5,
+            xtol=1e-5,
+            gtol=1e-5,
+        )
+        self._last_solution = np.asarray(result.x, dtype=float)
         return self._last_solution
 
     def forward_kinematics(self, arm_angles):
-        full = np.zeros(len(self.chain.links))
-        full[1:1 + NUM_ARM_JOINTS] = arm_angles
-        fk = self.chain.forward_kinematics(full)
-        return fk[:3, 3], fk[:3, :3]
+        T = self._forward_transform(arm_angles)
+        return T[:3, 3], T[:3, :3]
+
+    def forward_points(self, arm_angles):
+        T, joint_positions = self._forward_transform(arm_angles, return_joint_positions=True)
+        tool = T[:3, 3]
+        shoulder = np.zeros(3, dtype=float)
+        elbow = joint_positions[OPENARM_ELBOW_JOINT_INDEX]
+        upper = elbow - shoulder
+        forearm = tool - elbow
+        wrist = tool - shoulder
+        plane = np.cross(upper, forearm)
+        return {
+            "shoulder": shoulder,
+            "elbow": elbow,
+            "tool": tool,
+            "joint_positions": np.asarray(joint_positions),
+            "upper_dir": upper,
+            "forearm_dir": forearm,
+            "wrist_dir": wrist,
+            "arm_plane": plane,
+            "elbow_angle": _angle_between(-upper, forearm),
+        }
+
+    def _forward_transform(self, arm_angles, return_joint_positions=False):
+        q = np.asarray(arm_angles, dtype=float)
+        T = np.eye(4)
+        joint_positions = []
+        for origin, axis, angle in zip(self.joint_origins, self.joint_axes, q):
+            T[:3, 3] += T[:3, :3] @ origin
+            joint_positions.append(T[:3, 3].copy())
+            T[:3, :3] = T[:3, :3] @ _rotation_matrix(axis, angle)
+
+        T[:3, 3] += T[:3, :3] @ OPENARM_TOOL_TRANSLATION
+        if return_joint_positions:
+            return T, joint_positions
+        return T
 
     def reset(self):
         self._last_solution = None
