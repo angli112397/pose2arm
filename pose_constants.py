@@ -1,7 +1,6 @@
 """Shared MediaPipe pose landmark constants."""
 
 NUM_POSE_LANDMARKS = 33
-NUM_HAND_LANDMARKS = 21
 
 LANDMARK = {
     "LEFT_SHOULDER": 11,

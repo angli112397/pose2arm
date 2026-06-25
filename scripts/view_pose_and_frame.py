@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Live GUI sanity check: draws the torso-local coordinate frame axes AND a
-skeleton overlay, both from pose_world_landmarks (the metric, GHUM-trained
-output retarget.py actually uses for all geometry -- see its module
-docstring), on top of the source video, in a real window on this machine's
-desktop. Needs a display, not meant to run over a headless SSH session.
+"""Real-time pose2arm demo.
+
+Displays the source video at video-clock speed, overlays the latest completed
+MediaPipe pose_world skeleton, and forwards that same latest pose into the
+dual OpenArm IK/Gazebo command path. MediaPipe runs in LIVE_STREAM mode so a
+slow inference result cannot block video display; stale pending results are
+dropped in favor of the newest available pose.
 
 pose_landmarks (normalized image-space output) is used only internally, as
 a screen-position anchor for projecting the world-landmark skeleton -- it is
@@ -39,10 +41,12 @@ Run: python3 scripts/view_pose_and_frame.py --input videos/<clip>.mp4
 import argparse
 import os
 import sys
+import threading
 import time
 
 import cv2
 import numpy as np
+from mediapipe.tasks.python import vision
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -50,7 +54,7 @@ sys.path.insert(0, SCRIPT_DIR)
 sys.path.insert(0, REPO_ROOT)
 
 from extract_pose import _make_pose_landmarker, _to_mp_image
-from openarm_live import GazeboForwardPositionPublisher, OpenArmLiveController
+from openarm_live import OpenArmIKForwarder
 from pose_constants import LANDMARK, POSE_CONNECTIONS
 from retarget import ROOT_BETA, ROOT_MIN_CUTOFF, compute_body_frame
 from smoothing import VectorOneEuroFilter
@@ -163,18 +167,22 @@ def _iter_pose_frames(video_path, landmarker, fps, max_frames=None):
                 break
             timestamp_ms = int(round((frame_idx / fps) * 1000))
             result = landmarker.detect_for_video(_to_mp_image(frame), timestamp_ms)
-            if result.pose_landmarks and result.pose_world_landmarks:
-                norm_lm = np.array([[p.x, p.y, p.z, p.visibility] for p in result.pose_landmarks[0]])
-                world_lm = np.array([[p.x, p.y, p.z, p.visibility or 0.0] for p in result.pose_world_landmarks[0]])
-                yield frame, norm_lm, world_lm
-            else:
-                yield frame, None, None
+            norm_lm, world_lm = _pose_arrays_from_result(result)
+            yield frame, norm_lm, world_lm
             frame_idx += 1
     finally:
         cap.release()
 
 
-def _calibrate_scale(video_path, fps, width, height, n_calib_frames=10, max_frames_to_try=120):
+def _pose_arrays_from_result(result):
+    if result.pose_landmarks and result.pose_world_landmarks:
+        norm_lm = np.array([[p.x, p.y, p.z, p.visibility] for p in result.pose_landmarks[0]])
+        world_lm = np.array([[p.x, p.y, p.z, p.visibility or 0.0] for p in result.pose_world_landmarks[0]])
+        return norm_lm, world_lm
+    return None, None
+
+
+def _calibrate_scale(video_path, fps, width, height, delegate="cpu", n_calib_frames=10, max_frames_to_try=120):
     """Silent pre-pass: read frames from the start until n_calib_frames have a
     detected pose, accumulate bone-pair ratios, return the calibrated scale.
     Uses its own throwaway landmarker (VIDEO mode tracks across frames, so
@@ -185,7 +193,7 @@ def _calibrate_scale(video_path, fps, width, height, n_calib_frames=10, max_fram
     fixed constants (retarget.ROOT_MIN_CUTOFF/ROOT_BETA); see retarget.py's
     module docstring and FAILURE_MODES.md for why a per-video calibration
 attempt was tried and dropped."""
-    landmarker = _make_pose_landmarker()
+    landmarker = _make_pose_landmarker(delegate=delegate)
     scale_calibrator = ScaleCalibrator(n_calib_frames)
     try:
         for _, norm_lm, world_lm in _iter_pose_frames(video_path, landmarker, fps, max_frames_to_try):
@@ -200,126 +208,182 @@ attempt was tried and dropped."""
     return scale_calibrator.finalize()
 
 
-def run(video_path, output_path=None, headless=False, publish_gazebo=False,
-        speed=1.0, max_frames=None, side="both"):
+def run_demo(video_path, headless=False, publish_gazebo=True, max_frames=None,
+             delegate="gpu", profile=False):
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise FileNotFoundError(f"could not open video: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
 
     print("calibrating world-skeleton scale...")
-    scale = _calibrate_scale(video_path, fps, width, height)
-    print(f"calibrated scale = {scale:.1f} px/m, starting playback")
+    scale = _calibrate_scale(video_path, fps, width, height, delegate=delegate)
+    print(f"calibrated scale = {scale:.1f} px/m, starting live playback")
 
     root_filter = VectorOneEuroFilter(12, fps, min_cutoff=ROOT_MIN_CUTOFF, beta=ROOT_BETA)
-    landmarker = _make_pose_landmarker()
-    writer = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)) if output_path else None
-    sides = ["right", "left"] if side == "both" else [side]
-    controllers = {}
-    publishers = {}
-    if publish_gazebo:
-        for arm_side in sides:
-            controllers[arm_side] = OpenArmLiveController(fps, side=arm_side)
-            publishers[arm_side] = GazeboForwardPositionPublisher(side=arm_side)
+
+    shared = {
+        "latest": None,
+        "pending": {},
+        "submitted": 0,
+        "completed": 0,
+        "detected": 0,
+        "dropped_pending": 0,
+    }
+    lock = threading.Lock()
+
+    def on_result(result, _output_image, timestamp_ms):
+        norm_lm, world_lm = _pose_arrays_from_result(result)
+        with lock:
+            item = shared["pending"].pop(int(timestamp_ms), None)
+            if item is None:
+                return
+            frame_idx = item
+            shared["completed"] += 1
+            if norm_lm is not None:
+                shared["detected"] += 1
+            shared["latest"] = {
+                "frame_idx": frame_idx,
+                "timestamp_ms": int(timestamp_ms),
+                "norm_lm": norm_lm,
+                "world_lm": world_lm,
+                "completed_at": time.monotonic(),
+            }
+            old_keys = sorted(shared["pending"])[:-8]
+            for key in old_keys:
+                shared["pending"].pop(key, None)
+                shared["dropped_pending"] += 1
+
+    landmarker = _make_pose_landmarker(
+        delegate=delegate,
+        running_mode=vision.RunningMode.LIVE_STREAM,
+        result_callback=on_result,
+    )
 
     if not headless:
-        # WINDOW_NORMAL (resizable) instead of imshow's default WINDOW_AUTOSIZE
-        # (fixed, can't be dragged); WINDOW_GUI_NORMAL drops the Qt backend's
-        # default toolbar/statusbar chrome, leaving just the image.
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
         cv2.resizeWindow(WINDOW_NAME, width, height)
 
-    n_frames, n_detected = 0, 0
-    frame_period = 1.0 / max(1e-6, fps * speed)
-    next_frame_time = time.monotonic()
-
-    def spin_publishers():
-        for arm_publisher in publishers.values():
-            arm_publisher.spin_once()
-
-    def spin_and_wait(deadline):
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                break
-            spin_publishers()
-            sleep_time = min(0.002, max(0.0, deadline - now))
-            if sleep_time > 0.0:
-                time.sleep(sleep_time)
+    frame_period = 1.0 / max(1e-6, fps)
+    next_submit_time = time.monotonic()
+    frame_idx = 0
+    video_done = False
+    displayed_frames = 0
+    detected_display_frames = 0
+    last_display = None
+    quit_requested = False
+    end_grace_deadline = None
+    ik_forwarder = OpenArmIKForwarder(fps, side="both", profile=profile) if publish_gazebo else None
 
     try:
-        for frame, norm_lm, world_lm in _iter_pose_frames(video_path, landmarker, fps, max_frames=max_frames):
-            frame_start_time = time.monotonic()
-            if norm_lm is not None:
-                draw_world_skeleton(frame, world_lm, norm_lm, width, height, scale)
-                draw_body_frame(frame, world_lm, norm_lm, width, height, root_filter)
-                cv2.putText(frame, "cyan/magenta skeleton + axes = pose_world_landmarks (GHUM)", (10, height - 15),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
-                n_detected += 1
-            else:
-                cv2.putText(frame, "NO POSE DETECTED", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        while not quit_requested:
+            now = time.monotonic()
+            if not video_done and now >= next_submit_time:
+                if max_frames is not None and frame_idx >= max_frames:
+                    video_done = True
+                    end_grace_deadline = now + 1.0
+                else:
+                    ok, frame = cap.read()
+                    if not ok:
+                        video_done = True
+                        end_grace_deadline = now + 1.0
+                    else:
+                        timestamp_ms = int(round((frame_idx / fps) * 1000))
+                        with lock:
+                            shared["pending"][timestamp_ms] = frame_idx
+                            shared["submitted"] += 1
+                            old_keys = sorted(shared["pending"])[:-8]
+                            for key in old_keys:
+                                shared["pending"].pop(key, None)
+                                shared["dropped_pending"] += 1
+                        landmarker.detect_async(_to_mp_image(frame), timestamp_ms)
+                        display_frame = frame.copy()
+                        latest = None
+                        with lock:
+                            if shared["latest"] is not None:
+                                latest = shared["latest"].copy()
 
-            if controllers:
-                status_parts = []
-                for arm_side, controller in controllers.items():
-                    q, arm_status = controller.process(world_lm)
-                    status_parts.append(f"{arm_side[0]}:{arm_status}")
-                    if q is not None:
-                        command_dt = 1.0 / max(1e-6, fps * speed)
-                        publishers[arm_side].publish(q, command_dt)
-                cv2.putText(frame, " ".join(status_parts), (10, height - 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
-                spin_publishers()
+                        if latest is not None and latest["norm_lm"] is not None:
+                            draw_world_skeleton(display_frame, latest["world_lm"], latest["norm_lm"], width, height, scale)
+                            draw_body_frame(display_frame, latest["world_lm"], latest["norm_lm"], width, height, root_filter)
+                            detected_display_frames += 1
+                            if ik_forwarder is not None:
+                                ik_forwarder.submit_latest_pose(
+                                    latest["world_lm"],
+                                    latest["frame_idx"],
+                                    latest["timestamp_ms"],
+                                    command_dt=frame_period,
+                                )
+                        elif latest is not None:
+                            cv2.putText(display_frame, "LATEST RESULT: NO POSE", (20, 40),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
-            if writer is not None:
-                writer.write(frame)
-            if not headless:
-                cv2.imshow(WINDOW_NAME, frame)
-                next_frame_time = max(next_frame_time + frame_period, frame_start_time + frame_period)
-                key = 255
-                while time.monotonic() < next_frame_time:
-                    spin_publishers()
-                    key = cv2.waitKey(1) & 0xFF
-                    if key != 255:
-                        break
+                        if latest is None:
+                            cv2.putText(display_frame, "waiting for first async pose result", (20, 40),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                        else:
+                            lag_frames = frame_idx - latest["frame_idx"]
+                            lag_ms = timestamp_ms - latest["timestamp_ms"]
+                            status_text = ik_forwarder.status_text if ik_forwarder is not None else ""
+                            cv2.putText(
+                                display_frame,
+                                f"video frame={frame_idx} pose frame={latest['frame_idx']} lag={lag_frames}f/{lag_ms:.0f}ms {status_text}",
+                                (10, height - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+                            result_age_ms = 1000.0 * max(0.0, time.monotonic() - latest["completed_at"])
+                            cv2.putText(display_frame, f"video-clock async display; latest result age={result_age_ms:.1f}ms",
+                                        (10, height - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+                            if profile and ik_forwarder is not None:
+                                cv2.putText(display_frame, ik_forwarder.profile_text[:150],
+                                            (10, height - 65), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 200, 255), 1)
+
+                        last_display = display_frame
+                        displayed_frames += 1
+                        frame_idx += 1
+                        next_submit_time += frame_period
+
+            if not headless and last_display is not None:
+                cv2.imshow(WINDOW_NAME, last_display)
+                key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
-                    break
-            else:
-                next_frame_time = max(next_frame_time + frame_period, frame_start_time + frame_period)
-                spin_and_wait(next_frame_time)
-            n_frames += 1
+                    quit_requested = True
+
+            if video_done and (end_grace_deadline is None or time.monotonic() >= end_grace_deadline):
+                break
+            time.sleep(0.001)
     finally:
-        for arm_side, controller in controllers.items():
-            if controller.last_q is not None:
-                publishers[arm_side].publish(controller.last_q, 0.25)
+        cap.release()
         landmarker.close()
-        if writer is not None:
-            writer.release()
         if not headless:
             cv2.destroyAllWindows()
-        for arm_publisher in publishers.values():
-            arm_publisher.close()
+        if ik_forwarder is not None:
+            ik_forwarder.close()
 
-    print(f"pose detected on {n_detected}/{n_frames} viewed frames")
+    with lock:
+        submitted = shared["submitted"]
+        completed = shared["completed"]
+        detected = shared["detected"]
+        dropped_pending = shared["dropped_pending"]
+    print(
+        f"async pose detected on {detected}/{completed} completed results; "
+        f"submitted {submitted} frames; pending_dropped {dropped_pending}; "
+        f"displayed {detected_display_frames}/{displayed_frames} frames with latest pose"
+    )
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True)
-    parser.add_argument("--output", default=None, help="optional mp4 to also save the overlay")
-    parser.add_argument("--headless", action="store_true", help="skip the live window, only write --output")
-    parser.add_argument("--publish-gazebo", action="store_true",
-                        help="stream the same live MediaPipe frames through OpenArm IK to Gazebo")
-    parser.add_argument("--side", choices=["right", "left", "both"], default="both",
-                        help="OpenArm side to control when publishing to Gazebo")
-    parser.add_argument("--speed", type=float, default=1.0, help="video/control playback speed multiplier")
+    parser.add_argument("--input", default="videos/sample.mp4")
+    parser.add_argument("--headless", action="store_true", help="skip the live window")
     parser.add_argument("--max-frames", type=int, default=0, help="stop after N frames; 0 means full video")
+    parser.add_argument("--delegate", choices=["gpu", "cpu"], default="gpu",
+                        help="MediaPipe inference delegate")
+    parser.add_argument("--profile", action="store_true",
+                        help="print lightweight timing stats for the IK forwarder")
+    parser.add_argument("--no-gazebo", action="store_true",
+                        help="show the MediaPipe overlay without publishing arm commands")
     args = parser.parse_args()
     max_frames = None if args.max_frames == 0 else args.max_frames
-    run(args.input, args.output, args.headless, args.publish_gazebo,
-        args.speed, max_frames, args.side)
+    run_demo(args.input, args.headless, not args.no_gazebo, max_frames, args.delegate, args.profile)
 
 
 if __name__ == "__main__":

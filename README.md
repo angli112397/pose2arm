@@ -5,11 +5,11 @@ simplified dual OpenArm v2.0 model in ROS2 Humble + Gazebo Ignition/gz.
 
 ```text
 video frame
-  -> MediaPipe PoseLandmarker VIDEO mode
-  -> live pose_world skeleton overlay
+  -> MediaPipe PoseLandmarker LIVE_STREAM mode, GPU by default
+  -> live pose_world skeleton overlay using the latest completed result
   -> torso-local shoulder/elbow/wrist geometry
   -> One Euro smoothing
-  -> pose-likeness OpenArm IK
+  -> C++/Eigen pose-likeness OpenArm IK, SciPy fallback
   -> /left_forward_position_controller/commands
   -> /right_forward_position_controller/commands
   -> Gazebo dual-arm display model
@@ -121,16 +121,18 @@ source venv/bin/activate
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 ros2 run pose2arm view_pose_and_frame.py \
-  --input videos/sample_0p25x_24fps.mp4 \
-  --publish-gazebo
+  --input videos/sample.mp4 \
+  --profile
 ```
 
-Useful remaining flags:
+The demo is intentionally narrow now: async MediaPipe, dual arms, video-clock
+playback, and Gazebo publishing are the default path. Useful remaining flags:
 
-- `--side right|left|both`: default is `both`.
-- `--speed N`: playback/control speed multiplier.
-- `--headless --max-frames N`: run without opening the video window.
-- `--output out/demo.mp4`: save the skeleton overlay while running.
+- `--headless --max-frames N`: run a bounded smoke demo without opening the video window.
+- `--delegate cpu`: force CPU MediaPipe. The default `gpu` delegate falls back
+  to CPU automatically if EGL/GPU setup is unavailable in a headless shell.
+- `--no-gazebo`: show only the MediaPipe overlay, without publishing arm commands.
+- `--profile`: print IK forwarder timing stats.
 
 ## Smoke Tests
 
@@ -151,8 +153,16 @@ colcon build --symlink-install --parallel-workers 1 --executor sequential
 
 - The baseline is not SEW-Mimic's full closed-form solver; it is a numerical
   pose-likeness IK matched to the current OpenArm display model.
+- The ordinary independent IK path is backed by a C++/Eigen extension. The
+  coupled collision fallback is still Python/SciPy and can create occasional
+  latency spikes.
 - MediaPipe pose_world landmarks are good enough for the current demo, but the
   project still needs camera-time tests after moving from video files to live
   camera input.
 - The simplified Gazebo torso is only a presentation body; the arm kinematics
   are the part intentionally matched to OpenArm v2.0.
+
+## Performance Notes
+
+Timing results for the async GPU demo, IK forwarder, and dual-arm IK
+optimizations are recorded in `docs/performance_notes.md`.

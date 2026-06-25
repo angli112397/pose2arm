@@ -1,9 +1,16 @@
 """OpenArm pose-likeness IK, independent of the Gazebo runtime."""
 
+import os
+
 import numpy as np
 from scipy.optimize import least_squares
 
 from openarm_common import joint_limits_for_side
+
+try:
+    import openarm_ik_cpp as _openarm_ik_cpp
+except Exception:
+    _openarm_ik_cpp = None
 
 NUM_ARM_JOINTS = 7
 RIGHT_OPENARM_JOINT_ORIGINS = np.array([
@@ -48,6 +55,17 @@ OPENARM_TOOL_TRANSLATION = np.array([0.0205, 0.0, 0.0], dtype=float)
 OPENARM_ELBOW_JOINT_INDEX = 3  # zero-based joint4 origin, visually closest to the OpenArm elbow.
 POSE_LIKENESS_MAX_ELBOW_ANGLE = np.deg2rad(140.0)
 POSE_LIKENESS_LIMIT_MARGIN = np.deg2rad(15.0)
+POSE_LIKENESS_WEIGHTS = {
+    "upper_dir": 20.0,
+    "forearm_dir": 30.0,
+    "wrist_position": 2.0,
+    "arm_plane": 10.0,
+    "elbow_angle": 8.0,
+    "wrist_dir": 5.0,
+    "smooth": 1.0,
+    "home": 0.05,
+    "limit_margin": 6.0,
+}
 
 # All-zero is close to a straight-arm singular branch. Always warm-start from
 # a bent-elbow home pose, or from the previous frame's solution.
@@ -125,36 +143,28 @@ class OpenArmIK:
         self.joint_origins, self.joint_axes, self.joint_limits = _joint_metadata_for_side(self.side)
         self.home_seed = LEFT_OPENARM_HOME_SEED if self.side == "left" else RIGHT_OPENARM_HOME_SEED
         self._last_solution = None
+        self.use_cpp = _openarm_ik_cpp is not None and os.environ.get("POSE2ARM_DISABLE_CPP_IK") != "1"
 
     def solve_pose_likeness(self, pose_target, weights=None, max_nfev=80):
-        weights = {
-            "upper_dir": 20.0,
-            "forearm_dir": 30.0,
-            "arm_plane": 10.0,
-            "elbow_angle": 8.0,
-            "wrist_dir": 5.0,
-            "smooth": 1.0,
-            "home": 0.05,
-            "limit_margin": 6.0,
-            **(weights or {}),
-        }
         seed = self._last_solution if self._last_solution is not None else self.home_seed
         seed = np.clip(seed, self.joint_limits[:, 0], self.joint_limits[:, 1])
-        target_elbow_angle = min(float(pose_target.elbow_angle), POSE_LIKENESS_MAX_ELBOW_ANGLE)
+        if self.use_cpp and weights is None and hasattr(pose_target, "wrist_position"):
+            q = _openarm_ik_cpp.solve_pose_likeness(
+                side=self.side,
+                upper_dir=pose_target.upper_dir.tolist(),
+                forearm_dir=pose_target.forearm_dir.tolist(),
+                wrist_dir=pose_target.wrist_dir.tolist(),
+                arm_plane=pose_target.arm_plane.tolist(),
+                elbow_angle=float(pose_target.elbow_angle),
+                wrist_position=pose_target.wrist_position.tolist(),
+                seed=seed.tolist(),
+                max_nfev=min(int(max_nfev), 20),
+            )
+            self._last_solution = np.asarray(q, dtype=float)
+            return self._last_solution
 
         def residual(q):
-            points = self.forward_points(q)
-            parts = [
-                np.sqrt(weights["upper_dir"]) * _cosine_vector_residual(points["upper_dir"], pose_target.upper_dir),
-                np.sqrt(weights["forearm_dir"]) * _cosine_vector_residual(points["forearm_dir"], pose_target.forearm_dir),
-                np.sqrt(weights["wrist_dir"]) * _cosine_vector_residual(points["wrist_dir"], pose_target.wrist_dir),
-                np.sqrt(weights["arm_plane"]) * _cosine_vector_residual(points["arm_plane"], pose_target.arm_plane),
-                np.array([np.sqrt(weights["elbow_angle"]) * (points["elbow_angle"] - target_elbow_angle)]),
-                np.sqrt(weights["smooth"]) * (q - seed),
-                np.sqrt(weights["home"]) * (q - self.home_seed),
-                np.sqrt(weights["limit_margin"]) * _joint_limit_margin_residual(q, self.joint_limits),
-            ]
-            return np.concatenate(parts)
+            return self.pose_likeness_residual(q, pose_target, seed=seed, weights=weights)
 
         result = least_squares(
             residual,
@@ -167,6 +177,27 @@ class OpenArmIK:
         )
         self._last_solution = np.asarray(result.x, dtype=float)
         return self._last_solution
+
+    def pose_likeness_residual(self, q, pose_target, seed=None, weights=None):
+        weights = {**POSE_LIKENESS_WEIGHTS, **(weights or {})}
+        seed = self.home_seed if seed is None else np.asarray(seed, dtype=float)
+        target_elbow_angle = min(float(pose_target.elbow_angle), POSE_LIKENESS_MAX_ELBOW_ANGLE)
+        points = self.forward_points(q)
+        wrist_position_residual = np.zeros(3)
+        if hasattr(pose_target, "wrist_position"):
+            wrist_position_residual = points["tool"] - pose_target.wrist_position
+        parts = [
+            np.sqrt(weights["upper_dir"]) * _cosine_vector_residual(points["upper_dir"], pose_target.upper_dir),
+            np.sqrt(weights["forearm_dir"]) * _cosine_vector_residual(points["forearm_dir"], pose_target.forearm_dir),
+            np.sqrt(weights["wrist_dir"]) * _cosine_vector_residual(points["wrist_dir"], pose_target.wrist_dir),
+            np.sqrt(weights["wrist_position"]) * wrist_position_residual,
+            np.sqrt(weights["arm_plane"]) * _cosine_vector_residual(points["arm_plane"], pose_target.arm_plane),
+            np.array([np.sqrt(weights["elbow_angle"]) * (points["elbow_angle"] - target_elbow_angle)]),
+            np.sqrt(weights["smooth"]) * (q - seed),
+            np.sqrt(weights["home"]) * (q - self.home_seed),
+            np.sqrt(weights["limit_margin"]) * _joint_limit_margin_residual(q, self.joint_limits),
+        ]
+        return np.concatenate(parts)
 
     def forward_kinematics(self, arm_angles):
         T = self._forward_transform(arm_angles)

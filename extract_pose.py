@@ -1,5 +1,5 @@
-"""Per-frame body (and optional hand) keypoint extraction from a pre-recorded
-video file using the MediaPipe Tasks API.
+"""Per-frame body keypoint extraction from a pre-recorded video file using
+the MediaPipe Tasks API.
 
 Deliberately uses the VIDEO running mode (`detect_for_video`, fed real frame
 timestamps from the source file) rather than the IMAGE mode looped frame by
@@ -17,7 +17,7 @@ import numpy as np
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.core.base_options import BaseOptions
 
-from pose_constants import LANDMARK, NUM_HAND_LANDMARKS, NUM_POSE_LANDMARKS, POSE_CONNECTIONS
+from pose_constants import LANDMARK, NUM_POSE_LANDMARKS, POSE_CONNECTIONS
 
 _HERE = Path(__file__).resolve().parent
 _MODEL_DIR_CANDIDATES = [
@@ -39,27 +39,39 @@ def _model_path(filename):
 # heavy model's ~3x slower inference doesn't matter, and it measurably
 # reduces frame-to-frame jitter on real clips; see FAILURE_MODES.md.
 POSE_MODEL_PATH = _model_path("pose_landmarker_heavy.task")
-HAND_MODEL_PATH = _model_path("hand_landmarker.task")
 
-def _make_pose_landmarker(model_path=POSE_MODEL_PATH):
+def _delegate_from_name(name):
+    if name == "cpu":
+        return BaseOptions.Delegate.CPU
+    if name == "gpu":
+        return BaseOptions.Delegate.GPU
+    raise ValueError(f"unsupported MediaPipe delegate: {name}")
+
+
+def _make_pose_landmarker(model_path=POSE_MODEL_PATH, delegate="cpu",
+                          running_mode=vision.RunningMode.VIDEO, result_callback=None):
     options = vision.PoseLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=model_path),
-        running_mode=vision.RunningMode.VIDEO,
+        base_options=BaseOptions(model_asset_path=model_path, delegate=_delegate_from_name(delegate)),
+        running_mode=running_mode,
         num_poses=1,
+        result_callback=result_callback,
     )
-    return vision.PoseLandmarker.create_from_options(options)
+    try:
+        return vision.PoseLandmarker.create_from_options(options)
+    except Exception:
+        if delegate != "gpu":
+            raise
+        print("MediaPipe GPU delegate unavailable; falling back to CPU delegate", flush=True)
+        cpu_options = vision.PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=model_path, delegate=BaseOptions.Delegate.CPU),
+            running_mode=running_mode,
+            num_poses=1,
+            result_callback=result_callback,
+        )
+        return vision.PoseLandmarker.create_from_options(cpu_options)
 
 
-def _make_hand_landmarker(model_path=HAND_MODEL_PATH):
-    options = vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=model_path),
-        running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,
-    )
-    return vision.HandLandmarker.create_from_options(options)
-
-
-def extract_from_video(video_path, with_hands=False):
+def extract_from_video(video_path, delegate="cpu"):
     """Returns a dict of per-frame arrays:
       - "pose": (T, 33, 4) array of (x, y, z, visibility), normalized image coords
                 (x, y in [0,1] relative to frame size; z is MediaPipe's relative-depth
@@ -74,8 +86,6 @@ def extract_from_video(video_path, with_hands=False):
                 geometry from the normalized "pose" field, with zero added latency
                 (same forward pass, different output head). See FAILURE_MODES.md.
       - "pose_present": (T,) bool, False on frames where no person was detected
-      - "hands"/"hands_present" (only if with_hands=True): same shape idea, (T, 2, 21, 3)
-        with up to 2 hands; absent hands are filled with NaN.
       - "fps": float, the source video's frame rate (frames are processed in VIDEO mode
         using this for the timestamp clock MediaPipe's tracker expects)
     """
@@ -84,11 +94,9 @@ def extract_from_video(video_path, with_hands=False):
         raise FileNotFoundError(f"could not open video: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
-    pose_landmarker = _make_pose_landmarker()
-    hand_landmarker = _make_hand_landmarker() if with_hands else None
+    pose_landmarker = _make_pose_landmarker(delegate=delegate)
 
     poses, poses_world, pose_present = [], [], []
-    hands, hands_present = [], []
 
     frame_idx = 0
     try:
@@ -110,20 +118,10 @@ def extract_from_video(video_path, with_hands=False):
                 poses_world.append(np.full((NUM_POSE_LANDMARKS, 4), np.nan).tolist())
                 pose_present.append(False)
 
-            if with_hands:
-                hand_result = hand_landmarker.detect_for_video(mp_image, timestamp_ms)
-                frame_hands = np.full((2, NUM_HAND_LANDMARKS, 3), np.nan)
-                for h_idx, lm in enumerate(hand_result.hand_landmarks[:2]):
-                    frame_hands[h_idx] = [[p.x, p.y, p.z] for p in lm]
-                hands.append(frame_hands)
-                hands_present.append(len(hand_result.hand_landmarks) > 0)
-
             frame_idx += 1
     finally:
         cap.release()
         pose_landmarker.close()
-        if hand_landmarker is not None:
-            hand_landmarker.close()
 
     out = {
         "pose": np.array(poses, dtype=float),
@@ -131,9 +129,6 @@ def extract_from_video(video_path, with_hands=False):
         "pose_present": np.array(pose_present, dtype=bool),
         "fps": fps,
     }
-    if with_hands:
-        out["hands"] = np.array(hands, dtype=float)
-        out["hands_present"] = np.array(hands_present, dtype=bool)
     return out
 
 
@@ -175,10 +170,10 @@ def main():
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True, help="path to write keypoints .npz")
     parser.add_argument("--overlay-video", default=None, help="optional skeleton-overlay mp4 for visual sanity check")
-    parser.add_argument("--with-hands", action="store_true")
+    parser.add_argument("--delegate", choices=["cpu", "gpu"], default="cpu", help="MediaPipe inference delegate")
     args = parser.parse_args()
 
-    result = extract_from_video(args.input, with_hands=args.with_hands)
+    result = extract_from_video(args.input, delegate=args.delegate)
     detected = int(result["pose_present"].sum())
     total = len(result["pose_present"])
     print(f"pose detected on {detected}/{total} frames ({100 * detected / max(total, 1):.1f}%)")
