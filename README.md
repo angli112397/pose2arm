@@ -114,6 +114,9 @@ source install/setup.bash
 ros2 launch pose2arm openarm_gazebo.launch.py gui:=true
 ```
 
+The default Gazebo world uses a recording-friendly GUI layout: only the 3D
+view is loaded, without the entity tree or component-inspector sidebars.
+
 Terminal 2:
 
 ```bash

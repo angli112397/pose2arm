@@ -55,6 +55,8 @@ OPENARM_TOOL_TRANSLATION = np.array([0.0205, 0.0, 0.0], dtype=float)
 OPENARM_ELBOW_JOINT_INDEX = 3  # zero-based joint4 origin, visually closest to the OpenArm elbow.
 POSE_LIKENESS_MAX_ELBOW_ANGLE = np.deg2rad(140.0)
 POSE_LIKENESS_LIMIT_MARGIN = np.deg2rad(15.0)
+POSE_LIKENESS_SHOULDER_LIMIT_MARGIN = np.deg2rad(5.0)
+POSE_LIKENESS_MAX_JOINT_STEP = np.array([0.70, 0.70, 0.90, 0.90, 1.20, 1.20, 1.20], dtype=float)
 POSE_LIKENESS_WEIGHTS = {
     "upper_dir": 20.0,
     "forearm_dir": 30.0,
@@ -63,6 +65,8 @@ POSE_LIKENESS_WEIGHTS = {
     "elbow_angle": 8.0,
     "wrist_dir": 5.0,
     "smooth": 1.0,
+    "step_margin": 4.0,
+    "shoulder_home": 1.2,
     "home": 0.05,
     "limit_margin": 6.0,
 }
@@ -130,6 +134,13 @@ def _joint_limit_margin_residual(q, limits, margin=POSE_LIKENESS_LIMIT_MARGIN):
     return np.concatenate([lower, upper])
 
 
+def _joint_step_margin_residual(q, seed, max_step=POSE_LIKENESS_MAX_JOINT_STEP):
+    q = np.asarray(q, dtype=float)
+    seed = np.asarray(seed, dtype=float)
+    max_step = np.asarray(max_step, dtype=float)
+    return np.maximum(0.0, np.abs(q - seed) - max_step) / max_step
+
+
 class OpenArmIK:
     """Pose-likeness IK for one Gazebo OpenArm arm.
 
@@ -143,11 +154,13 @@ class OpenArmIK:
         self.joint_origins, self.joint_axes, self.joint_limits = _joint_metadata_for_side(self.side)
         self.home_seed = LEFT_OPENARM_HOME_SEED if self.side == "left" else RIGHT_OPENARM_HOME_SEED
         self._last_solution = None
+        self.last_reject_reason = ""
         self.use_cpp = _openarm_ik_cpp is not None and os.environ.get("POSE2ARM_DISABLE_CPP_IK") != "1"
 
     def solve_pose_likeness(self, pose_target, weights=None, max_nfev=80):
         seed = self._last_solution if self._last_solution is not None else self.home_seed
         seed = np.clip(seed, self.joint_limits[:, 0], self.joint_limits[:, 1])
+        had_previous_solution = self._last_solution is not None
         if self.use_cpp and weights is None and hasattr(pose_target, "wrist_position"):
             q = _openarm_ik_cpp.solve_pose_likeness(
                 side=self.side,
@@ -160,7 +173,7 @@ class OpenArmIK:
                 seed=seed.tolist(),
                 max_nfev=min(int(max_nfev), 20),
             )
-            self._last_solution = np.asarray(q, dtype=float)
+            self._last_solution = self._accept_solution(np.asarray(q, dtype=float), seed, had_previous_solution)
             return self._last_solution
 
         def residual(q):
@@ -175,8 +188,35 @@ class OpenArmIK:
             xtol=1e-5,
             gtol=1e-5,
         )
-        self._last_solution = np.asarray(result.x, dtype=float)
+        self._last_solution = self._accept_solution(np.asarray(result.x, dtype=float), seed, had_previous_solution)
         return self._last_solution
+
+    def _accept_solution(self, q, seed, had_previous_solution):
+        self.last_reject_reason = ""
+        q = np.asarray(q, dtype=float)
+        seed = np.asarray(seed, dtype=float)
+        if not np.isfinite(q).all():
+            self.last_reject_reason = "nonfinite"
+            raise ValueError("IK solution is not finite")
+        if np.any(q < self.joint_limits[:, 0] - 1e-6) or np.any(q > self.joint_limits[:, 1] + 1e-6):
+            self.last_reject_reason = "outside_limits"
+            raise ValueError("IK solution exceeds joint limits")
+
+        shoulder = q[:2]
+        shoulder_limits = self.joint_limits[:2]
+        shoulder_lower_margin = shoulder - shoulder_limits[:, 0]
+        shoulder_upper_margin = shoulder_limits[:, 1] - shoulder
+        if (
+            np.any(shoulder_lower_margin < POSE_LIKENESS_SHOULDER_LIMIT_MARGIN)
+            or np.any(shoulder_upper_margin < POSE_LIKENESS_SHOULDER_LIMIT_MARGIN)
+        ):
+            self.last_reject_reason = "shoulder_limit_margin"
+            raise ValueError("IK solution is too close to a shoulder joint limit")
+
+        if had_previous_solution and np.any(np.abs(q - seed) > POSE_LIKENESS_MAX_JOINT_STEP):
+            self.last_reject_reason = "joint_step"
+            raise ValueError("IK solution jumps too far from previous frame")
+        return q
 
     def pose_likeness_residual(self, q, pose_target, seed=None, weights=None):
         weights = {**POSE_LIKENESS_WEIGHTS, **(weights or {})}
@@ -194,6 +234,8 @@ class OpenArmIK:
             np.sqrt(weights["arm_plane"]) * _cosine_vector_residual(points["arm_plane"], pose_target.arm_plane),
             np.array([np.sqrt(weights["elbow_angle"]) * (points["elbow_angle"] - target_elbow_angle)]),
             np.sqrt(weights["smooth"]) * (q - seed),
+            np.sqrt(weights["step_margin"]) * _joint_step_margin_residual(q, seed),
+            np.sqrt(weights["shoulder_home"]) * (q[:2] - self.home_seed[:2]),
             np.sqrt(weights["home"]) * (q - self.home_seed),
             np.sqrt(weights["limit_margin"]) * _joint_limit_margin_residual(q, self.joint_limits),
         ]

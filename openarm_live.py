@@ -55,17 +55,27 @@ class OpenArmLiveController:
         self.calib_frames = []
         self.last_world_lm = None
         self.last_q = None
+        self._bad_ik_frames = 0
 
     def process(self, world_lm):
         pose_target, status = self.pose_target_from_world(world_lm)
         if pose_target is None:
             return self.last_q, status
 
+        return self.solve_target(pose_target)
+
+    def solve_target(self, pose_target):
         try:
             q = self.ik.solve_pose_likeness(pose_target)
         except ValueError:
-            return self.last_q, "holding"
+            self._bad_ik_frames += 1
+            if self._bad_ik_frames >= 3:
+                self.ik.reset()
+                self._bad_ik_frames = 0
+            reason = self.ik.last_reject_reason or "ik"
+            return self.last_q, f"holding:{reason}"
 
+        self._bad_ik_frames = 0
         return self.set_command(q), "tracking"
 
     def pose_target_from_world(self, world_lm):
@@ -186,7 +196,15 @@ class DualOpenArmLiveController:
                 for side, controller in self.controllers.items()
             }
 
-        left_q, right_q = self._solve_independent(targets)
+        left_q, left_status = self.controllers["left"].solve_target(targets["left"])
+        right_q, right_status = self.controllers["right"].solve_target(targets["right"])
+        if left_q is None or right_q is None or left_status != "tracking" or right_status != "tracking":
+            self.last_mode = "hold"
+            return {
+                "left": (left_q, left_status),
+                "right": (right_q, right_status),
+            }
+
         min_distance = self.min_inter_arm_distance(left_q, right_q)
         if min_distance < DUAL_ARM_SAFE_DISTANCE:
             self._near_frames = DUAL_ARM_FALLBACK_CONSECUTIVE_FRAMES
@@ -209,13 +227,6 @@ class DualOpenArmLiveController:
             "left": (left_q, status),
             "right": (right_q, status),
         }
-
-    def _solve_independent(self, targets):
-        left = self.controllers["left"]
-        right = self.controllers["right"]
-        left_q = left.set_command(left.ik.solve_pose_likeness(targets["left"]))
-        right_q = right.set_command(right.ik.solve_pose_likeness(targets["right"]))
-        return left_q, right_q
 
     def _solve_coupled(self, targets):
         left = self.controllers["left"]
@@ -247,8 +258,14 @@ class DualOpenArmLiveController:
             xtol=1e-4,
             gtol=1e-4,
         )
-        left_q = left.set_command(result.x[:7])
-        right_q = right.set_command(result.x[7:])
+        try:
+            left_candidate = left.ik._accept_solution(result.x[:7], left_seed, had_previous_solution=True)
+            right_candidate = right.ik._accept_solution(result.x[7:], right_seed, had_previous_solution=True)
+        except ValueError:
+            return left.last_q, right.last_q
+
+        left_q = left.set_command(left_candidate)
+        right_q = right.set_command(right_candidate)
         left.ik._last_solution = left_q
         right.ik._last_solution = right_q
         return left_q, right_q

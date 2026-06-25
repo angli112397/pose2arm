@@ -15,6 +15,7 @@ using Mat3 = Eigen::Matrix3d;
 
 constexpr double kMaxElbowAngle = 140.0 * M_PI / 180.0;
 constexpr double kLimitMargin = 15.0 * M_PI / 180.0;
+const Vec7 kMaxJointStep = (Vec7() << 0.70, 0.70, 0.90, 0.90, 1.20, 1.20, 1.20).finished();
 
 struct ArmMeta {
   Eigen::Matrix<double, 7, 3> origins;
@@ -159,7 +160,7 @@ Eigen::VectorXd residual(const ArmMeta& meta, const PoseTarget& target, const Ve
   forward_points(meta, q, elbow, tool, upper, forearm, wrist, plane, elbow_angle);
 
   const double target_elbow = std::min(target.elbow_angle, kMaxElbowAngle);
-  Eigen::VectorXd r(44);
+  Eigen::VectorXd r(53);
   int k = 0;
   auto add3 = [&](double weight, const Vec3& v) {
     r.segment<3>(k) = std::sqrt(weight) * v;
@@ -172,6 +173,10 @@ Eigen::VectorXd residual(const ArmMeta& meta, const PoseTarget& target, const Ve
   add3(10.0, cosine_residual(plane, target.arm_plane));
   r(k++) = std::sqrt(8.0) * (elbow_angle - target_elbow);
   r.segment<7>(k) = (q - seed); k += 7;
+  for (int i = 0; i < 7; ++i) {
+    r(k++) = std::sqrt(4.0) * std::max(0.0, std::abs(q(i) - seed(i)) - kMaxJointStep(i)) / kMaxJointStep(i);
+  }
+  r.segment<2>(k) = std::sqrt(1.2) * (q.segment<2>(0) - meta.home.segment<2>(0)); k += 2;
   r.segment<7>(k) = std::sqrt(0.05) * (q - meta.home); k += 7;
   for (int i = 0; i < 7; ++i) {
     const double lower_margin = q(i) - meta.limits(i, 0);
