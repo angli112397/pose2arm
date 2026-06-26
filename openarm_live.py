@@ -13,6 +13,8 @@ from pose_constants import LANDMARK
 from retarget import (
     ARM_BETA,
     ARM_MIN_CUTOFF,
+    OPENARM_ARM_LENGTH,
+    OPENARM_ANCHOR,
     ROOT_BETA,
     ROOT_MIN_CUTOFF,
     Retargeter,
@@ -20,14 +22,8 @@ from retarget import (
     openarm_body_to_robot_for_side,
     to_body_frame,
 )
+from openarm_common import OPENARM_BASE_OFFSETS
 from smoothing import VectorOneEuroFilter
-
-OPENARM_ARM_LENGTH = 0.455
-OPENARM_ANCHOR = np.array([0.0, 0.0, 0.0])
-OPENARM_BASE_OFFSETS = {
-    "left": np.array([0.0, 0.031, 0.0], dtype=float),
-    "right": np.array([0.0, -0.031, 0.0], dtype=float),
-}
 DUAL_ARM_SAFE_DISTANCE = 0.055
 DUAL_ARM_COLLISION_WEIGHT = 45.0
 DUAL_ARM_WARNING_DISTANCE = 0.060

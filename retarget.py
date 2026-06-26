@@ -34,6 +34,7 @@ import numpy as np
 
 from pose_constants import LANDMARK
 from ik_solver import OpenArmIK
+from openarm_common import OPENARM_ARM_LENGTH, OPENARM_ANCHOR  # noqa: F401 (re-exported)
 from smoothing import one_euro_sequence
 
 # Light residual filter, not the primary jitter fix (see module docstring).
@@ -112,9 +113,6 @@ def openarm_body_to_robot_for_side(side):
     if side not in {"left", "right"}:
         raise ValueError(f"unknown OpenArm side {side!r}")
     return body_to_robot
-
-OPENARM_ARM_LENGTH = 0.455
-OPENARM_ANCHOR = np.zeros(3, dtype=float)
 
 
 def _normalize(v):

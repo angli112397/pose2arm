@@ -2,6 +2,14 @@
 
 import numpy as np
 
+# Physical arm geometry (OpenArm v2.0)
+OPENARM_ARM_LENGTH = 0.455          # shoulder-to-wrist reach, metres
+OPENARM_ANCHOR = np.zeros(3)        # robot-frame shoulder anchor (origin)
+OPENARM_BASE_OFFSETS = {            # bimanual base mount offsets
+    "left":  np.array([0.0,  0.031, 0.0], dtype=float),
+    "right": np.array([0.0, -0.031, 0.0], dtype=float),
+}
+
 RIGHT_JOINT_NAMES = [
     "openarm_right_joint1",
     "openarm_right_joint2",
