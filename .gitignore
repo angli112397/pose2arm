@@ -6,6 +6,8 @@ __pycache__/
 build/
 install/
 log/
+logs/
+outputs/
 models/*.task
 videos/*.mp4
 data/*

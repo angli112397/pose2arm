@@ -10,6 +10,21 @@ OPENARM_BASE_OFFSETS = {            # bimanual base mount offsets
     "right": np.array([0.0, -0.031, 0.0], dtype=float),
 }
 
+# ── Target observation layout (18D total, 9D per arm) ─────────────────────────
+# Per arm: upper_dir(3)  forearm_dir(3)  arm_plane(3)  — all unit vectors
+#   upper_dir   : shoulder→elbow direction (scale-invariant)
+#   forearm_dir : elbow→wrist direction (scale-invariant)
+#   arm_plane   : normal to shoulder-elbow-wrist plane (elbow swivel / null-space)
+TARGET_OBS_DIM = 18
+
+T_UPPER_L = slice(0, 3)
+T_FORE_L  = slice(3, 6)
+T_PLANE_L = slice(6, 9)
+
+T_UPPER_R = slice( 9, 12)
+T_FORE_R  = slice(12, 15)
+T_PLANE_R = slice(15, 18)
+
 RIGHT_JOINT_NAMES = [
     "openarm_right_joint1",
     "openarm_right_joint2",

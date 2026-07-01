@@ -18,13 +18,17 @@ LOCAL_USD = str(_REPO_ROOT / "rl" / "assets" / "openarm_bimanual.usd")
 OPENARM_BI_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=LOCAL_USD,
+        activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=True,
-            max_depenetration_velocity=5.0,
+            max_depenetration_velocity=10.0,
+        ),
+        collision_props=sim_utils.CollisionPropertiesCfg(
+            contact_offset=0.005,
         ),
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-            enabled_self_collisions=False,
-            solver_position_iteration_count=8,
+            enabled_self_collisions=False,  # Stage 1: off
+            solver_position_iteration_count=10,
             solver_velocity_iteration_count=0,
         ),
     ),
@@ -41,12 +45,12 @@ OPENARM_BI_CFG = ArticulationCfg(
                 "openarm_right_joint[1-7]",
             ],
             velocity_limit_sim={
-                "openarm_left_joint[1-2]":  2.175,
-                "openarm_right_joint[1-2]": 2.175,
-                "openarm_left_joint[3-4]":  2.175,
-                "openarm_right_joint[3-4]": 2.175,
-                "openarm_left_joint[5-7]":  2.61,
-                "openarm_right_joint[5-7]": 2.61,
+                "openarm_left_joint[1-2]":  16.755,
+                "openarm_right_joint[1-2]": 16.755,
+                "openarm_left_joint[3-4]":  5.4454,
+                "openarm_right_joint[3-4]": 5.4454,
+                "openarm_left_joint[5-7]":  20.944,
+                "openarm_right_joint[5-7]": 20.944,
             },
             effort_limit_sim={
                 "openarm_left_joint[1-2]":  40.0,

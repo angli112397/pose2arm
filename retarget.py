@@ -130,6 +130,7 @@ class PoseTarget:
     arm_plane: np.ndarray
     elbow_angle: float
     wrist_position: np.ndarray
+    elbow_position: np.ndarray
     orientation: np.ndarray
 
 
@@ -269,6 +270,7 @@ class Retargeter:
         forearm = wrist - elbow
         wrist_dir = wrist - shoulder
         target_position = self.robot_anchor + self.scale * (self.body_to_robot @ wrist_relative)
+        elbow_position = self.robot_anchor + self.scale * (self.body_to_robot @ upper)
         return PoseTarget(
             upper_dir=self.body_to_robot @ _normalize(upper),
             forearm_dir=self.body_to_robot @ _normalize(forearm),
@@ -276,6 +278,7 @@ class Retargeter:
             arm_plane=self.body_to_robot @ _normalize(normal),
             elbow_angle=elbow_angle,
             wrist_position=target_position,
+            elbow_position=elbow_position,
             orientation=self.body_to_robot @ R,
         )
 

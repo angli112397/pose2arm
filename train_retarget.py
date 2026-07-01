@@ -21,6 +21,8 @@ parser.add_argument("--max_iters",  type=int, default=None,
                     help="PPO iterations (not total timesteps).")
 parser.add_argument("--checkpoint", type=str, default=None,
                     help="Resume from checkpoint path.")
+parser.add_argument("--lr",         type=float, default=None,
+                    help="Override learning rate (e.g. 1e-4). Useful when fine-tuning from a checkpoint.")
 parser.add_argument("--seed",       type=int, default=42)
 AppLauncher.add_app_launcher_args(parser)   # adds --headless, --device, etc.
 args_cli = parser.parse_args()
@@ -83,6 +85,10 @@ def main():
     if args_cli.checkpoint:
         print(f"[INFO] resuming from {args_cli.checkpoint}")
         runner.agent.load(args_cli.checkpoint)
+        if args_cli.lr is not None:
+            for pg in runner.agent.optimizer.param_groups:
+                pg["lr"] = args_cli.lr
+            print(f"[INFO] optimizer LR overridden → {args_cli.lr}")
 
     t0 = time.time()
     runner.run()

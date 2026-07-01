@@ -1,12 +1,13 @@
 # pose2arm
 
-Real-time human arm motion retargeting onto a dual OpenArm v2.0 robot.
-Two inference paths share the same MediaPipe + retargeting front-end:
+Real-time human arm motion retargeting onto a dual [OpenArm v2.0](https://github.com/OpenRobotLab/openarm) robot,
+driven by a PPO policy trained in [Isaac Lab](https://isaac-sim.github.io/IsaacLab/).
 
-| Path | Controller | Visualisation | Use case |
-|------|-----------|---------------|----------|
-| **RL (primary)** | PPO policy (`best_agent.pt`) | Isaac Sim GUI | Sim demo, development |
-| **IK (hardware)** | C++/Eigen pose-likeness IK | Gazebo + ROS2 | Real-robot deployment |
+A webcam (or pre-recorded video) feeds into MediaPipe for skeleton extraction. The resulting
+arm geometry is passed as an 18-D observation to a learned policy that outputs joint targets
+for both arms simultaneously in Isaac Sim.
+
+![Demo](docs/demo.gif)
 
 ---
 
@@ -14,27 +15,25 @@ Two inference paths share the same MediaPipe + retargeting front-end:
 
 ```
 video / webcam
-  → MediaPipe PoseLandmarker (LIVE_STREAM)
+  → MediaPipe PoseLandmarker (LIVE_STREAM, GPU delegate)
   → torso-local shoulder / elbow / wrist geometry
   → One Euro smoothing
-  ┌─ RL path ──────────────────────────────────────────┐
-  │  24-D target obs (direction vectors + arm plane)   │
-  │  → PPO policy forward pass (PyTorch, no ROS2)      │
-  │  → Isaac Sim joint position targets                │
-  └────────────────────────────────────────────────────┘
-  ┌─ IK path ──────────────────────────────────────────┐
-  │  PoseTarget (6-DOF end-effector)                   │
-  │  → C++/Eigen pose-likeness IK (SciPy fallback)     │
-  │  → /left|right_forward_position_controller/commands│
-  │  → Gazebo / real hardware                          │
-  └────────────────────────────────────────────────────┘
+  → 18-D target obs  [upper_dir(3) | forearm_dir(3) | arm_plane(3)] × 2 arms
+  → PPO policy  (92-D obs → 14-D joint action)
+  → Isaac Sim dual-arm joint position targets
+```
+
+Full observation (92-D):
+
+```
+target_t (18) | target_t+1 (18) | sin(q) (14) | cos(q) (14) | q_vel/20.944 (14) | prev_action (14)
 ```
 
 ---
 
 ## Setup
 
-### Common dependencies
+### 1. Pose pipeline (`venv/`)
 
 ```bash
 python3 -m venv venv
@@ -46,125 +45,116 @@ curl -s -o models/pose_landmarker_heavy.task \
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task"
 ```
 
-### Isaac Lab (RL path)
+### 2. Isaac Lab (`isaac_venv/`)
 
-Install [Isaac Lab](https://isaac-sim.github.io/IsaacLab/) into a separate venv
-(`~/isaac_venv`). The RL environment requires Isaac Sim 4.5 + Isaac Lab 2.x.
+Install [Isaac Sim 4.5 + Isaac Lab 0.54](https://isaac-sim.github.io/IsaacLab/) into `~/isaac_venv`.
+Then install the RL extras:
 
-Convert the URDF to USD once (only needed after URDF changes):
+```bash
+~/IsaacLab/isaaclab.sh -p -m pip install -r requirements-rl.txt
+```
+
+Convert the robot URDF to USD once (required before first training run):
 
 ```bash
 source /opt/ros/humble/setup.bash
-source install/local_setup.bash
 source ~/isaac_venv/bin/activate
 python3 scripts/convert_urdf_local.py \
   --urdf gazebo_openarm/urdf/openarm_dual_arm_gazebo.urdf.xacro \
   --output rl/assets/openarm_bimanual.usd
 ```
 
-### ROS2 + Gazebo (IK / hardware path)
-
-```bash
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install --parallel-workers 1 --executor sequential
-source install/setup.bash
-```
-
 ---
 
-## RL Training
+## Dataset & Training
 
-Extract target poses from a reference video (one-time):
+### 1. Extract poses from video
 
 ```bash
 source venv/bin/activate
-python3 scripts/prepare_rl_poses.py --input videos/sample.mp4
+python3 scripts/generate_ik_dataset.py --input videos/sample.mp4
 ```
 
-Train (≈1.5 h on RTX 5060 Ti, 64 parallel envs):
+Outputs `data/rl_poses.npz` with `target_obs (N, 18)` and `joint_angles (N, 14)`.
+Includes left-right mirror augmentation (2× dataset size).
+
+### 2. BC pre-training (optional warm start)
 
 ```bash
 source ~/isaac_venv/bin/activate
-python3 train_retarget.py --num_envs 64 --headless
+python3 scripts/bc_pretrain.py --epochs 200
+# → logs/bc_pretrained.pt
+```
+
+### 3. RL training
+
+```bash
+source ~/isaac_venv/bin/activate
+python3 train_retarget.py --headless --num_envs 256
+# Resume from checkpoint:
+python3 train_retarget.py --headless --checkpoint logs/bc_pretrained.pt
 ```
 
 Checkpoints are saved under `logs/skrl/openarm_retarget/*/checkpoints/`.
-`best_agent.pt` tracks the highest mean episode reward.
-
-**Known issue (first run):** `entropy_loss_scale: 0.005` causes policy STD to
-drift to ~7 after step 200k, limiting final quality. For the next run set:
-
-```yaml
-# rl/agents/skrl_ppo_cfg.yaml
-entropy_loss_scale: 0.0
-max_log_std: 0.5
-```
+`best_agent.pt` tracks the highest mean episode reward (~127 total reward on RTX 5060 Ti).
 
 ---
 
-## RL Demo (Isaac Sim)
+## Demo
 
 ```bash
 source ~/isaac_venv/bin/activate
+
 python3 demo_isaac_gui.py                              # default: slow-motion sample video
-python3 demo_isaac_gui.py --source videos/sample.mp4  # full-speed video
+python3 demo_isaac_gui.py --source videos/sample.mp4  # full-speed
 python3 demo_isaac_gui.py --source 0                   # webcam
 python3 demo_isaac_gui.py --checkpoint path/to/agent.pt
 ```
 
-Two Isaac Sim windows open: the main 3D viewport (robot) and a floating
-"Reference Video" panel showing the source video with skeleton overlay.
+Two Isaac Sim windows open: the main 3D viewport (robot) and a "Reference Video" panel
+showing the source video with skeleton overlay and colored arm-frame axes
+(red = upper arm direction, green = forearm, blue = arm plane normal).
+
+The demo auto-detects the latest checkpoint under `logs/skrl/openarm_retarget/`.
 
 ---
 
-## IK / Gazebo Demo
+## Architecture
 
-Terminal 1 — launch Gazebo:
+### Coordinate convention
 
-```bash
-source /opt/ros/humble/setup.bash && source install/setup.bash
-ros2 launch pose2arm openarm_gazebo.launch.py gui:=true
-```
-
-Terminal 2 — run retargeting:
-
-```bash
-source venv/bin/activate
-source /opt/ros/humble/setup.bash && source install/setup.bash
-python3 scripts/view_pose_and_frame.py --input videos/sample.mp4 --profile
-```
-
-Useful flags: `--headless --max-frames N`, `--delegate cpu`, `--no-gazebo`,
-`--profile`.
-
----
-
-## Coordinate Convention
-
-`retarget.compute_body_frame()` defines the human torso frame:
+`retarget.compute_body_frame()` defines a torso-local frame from shoulders and hips:
 
 - `+body_x`: left shoulder → right shoulder
 - `+body_y`: hip midpoint → shoulder midpoint
-- `+body_z`: torso normal from `cross(body_x, body_y)`
+- `+body_z`: `cross(body_x, body_y)` (chest forward)
 
-Body → robot mapping (same for both arms, reflection is in URDF geometry):
+Body → robot mapping (same for both arms; symmetry is in the URDF joint axes):
 
 ```python
-OPENARM_BODY_TO_ROBOT = [[ 0, 0, -1], [-1, 0, 0], [0, 1, 0]]
+OPENARM_BODY_TO_ROBOT = [[ 0,  0, -1],
+                          [-1,  0,  0],
+                          [ 0,  1,  0]]
+# human forward → robot +X
+# human right   → robot -Y
+# human up      → robot +Z
 ```
 
-Human forward → robot `+X`, human right → robot `-Y`, human up → robot `+Z`.
-
----
-
-## OpenArm Model
+### OpenArm model
 
 `gazebo_openarm/urdf/openarm_dual_arm_gazebo.urdf.xacro`:
 
-- OpenArm v2.0 joint origins, axes, limits, velocities, inertials and meshes.
+- OpenArm v2.0 joint origins, axes, limits, velocities, inertials, and meshes.
 - Bimanual base spacing: left `y = +0.031 m`, right `y = −0.031 m`.
-- Positive collision mesh scales (DART rejects negative scales from upstream).
-- Simplified torso/head for display; no gripper.
+- Positive collision mesh scales (DART rejects negative scales from upstream URDF).
+
+`rl/assets/openarm_bimanual.usd` is the Isaac Sim USD derived from the above URDF.
+
+### Reset state initialization (RSI)
+
+Each episode resets the robot to the IK solution for that episode's start frame,
+rather than a fixed home pose. This eliminates the large first-step rate penalty
+that would otherwise discourage the policy from moving away from the home pose.
 
 ---
 
@@ -172,34 +162,26 @@ Human forward → robot `+X`, human right → robot `-Y`, human up → robot `+Z
 
 ```bash
 source venv/bin/activate
+
+# Syntax check
 python3 -m py_compile extract_pose.py ik_solver.py openarm_common.py \
         openarm_live.py pose_constants.py retarget.py smoothing.py scripts/*.py
+
+# Unit tests
 python3 smoothing.py
 python3 scripts/smoke_test_retarget_geometry.py
 python3 scripts/smoke_test_openarm_ik.py
-
-# ROS2 model check (needs ROS2 sourced)
-source /opt/ros/humble/setup.bash && source install/setup.bash
-python3 scripts/smoke_test_openarm_model.py
 ```
 
 ---
 
-## Current Limitations
+## Known Limitations
 
-- RL policy trained on `sample.mp4` only; generalisation to other motions or
-  body proportions is untested.
-- Policy STD explosion in first training run causes visible jitter in demo
-  (mitigated by EMA smoothing, fixed by retraining with `entropy_loss_scale: 0`).
-- IK-path coupled collision avoidance (dual-arm `least_squares`) is Python/SciPy
-  and can create occasional latency spikes; no equivalent in the RL path (the
-  policy has no explicit collision cost).
-- MediaPipe `pose_world` landmarks assume GHUM body proportions; camera-time
-  accuracy on real subjects is untested.
-
----
-
-## Performance Notes
-
-Timing results for the IK forwarder and dual-arm optimisations are in
-`docs/performance_notes.md`.
+- Policy trained on `sample.mp4` only; generalisation to other motions or body
+  proportions is untested.
+- MediaPipe `pose_world` landmarks assume GHUM body proportions; per-person
+  accuracy is untested without camera calibration.
+- Arm-plane singularity near fully extended elbows: the IK dataset and policy
+  are trained on the sample video, which avoids extreme extensions.
+- No explicit inter-arm collision cost in the RL reward; the policy relies on the
+  physics simulation to avoid self-collision passively.

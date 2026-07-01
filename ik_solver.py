@@ -1,16 +1,9 @@
-"""OpenArm pose-likeness IK, independent of the Gazebo runtime."""
-
-import os
+"""OpenArm 7-DOF pose-likeness IK (SciPy / Levenberg-Marquardt)."""
 
 import numpy as np
 from scipy.optimize import least_squares
 
 from openarm_common import joint_limits_for_side
-
-try:
-    import openarm_ik_cpp as _openarm_ik_cpp
-except Exception:
-    _openarm_ik_cpp = None
 
 NUM_ARM_JOINTS = 7
 RIGHT_OPENARM_JOINT_ORIGINS = np.array([
@@ -142,11 +135,9 @@ def _joint_step_margin_residual(q, seed, max_step=POSE_LIKENESS_MAX_JOINT_STEP):
 
 
 class OpenArmIK:
-    """Pose-likeness IK for one Gazebo OpenArm arm.
+    """Pose-likeness IK for one OpenArm 7-DOF arm.
 
-    Coordinates are relative to the side-specific OpenArm base link. The
-    Gazebo xacro mounts those true OpenArm base frames to the simplified
-    display body.
+    Coordinates are in the side-specific OpenArm base frame.
     """
 
     def __init__(self, side="right"):
@@ -155,26 +146,11 @@ class OpenArmIK:
         self.home_seed = LEFT_OPENARM_HOME_SEED if self.side == "left" else RIGHT_OPENARM_HOME_SEED
         self._last_solution = None
         self.last_reject_reason = ""
-        self.use_cpp = _openarm_ik_cpp is not None and os.environ.get("POSE2ARM_DISABLE_CPP_IK") != "1"
 
     def solve_pose_likeness(self, pose_target, weights=None, max_nfev=80):
         seed = self._last_solution if self._last_solution is not None else self.home_seed
         seed = np.clip(seed, self.joint_limits[:, 0], self.joint_limits[:, 1])
         had_previous_solution = self._last_solution is not None
-        if self.use_cpp and weights is None and hasattr(pose_target, "wrist_position"):
-            q = _openarm_ik_cpp.solve_pose_likeness(
-                side=self.side,
-                upper_dir=pose_target.upper_dir.tolist(),
-                forearm_dir=pose_target.forearm_dir.tolist(),
-                wrist_dir=pose_target.wrist_dir.tolist(),
-                arm_plane=pose_target.arm_plane.tolist(),
-                elbow_angle=float(pose_target.elbow_angle),
-                wrist_position=pose_target.wrist_position.tolist(),
-                seed=seed.tolist(),
-                max_nfev=min(int(max_nfev), 20),
-            )
-            self._last_solution = self._accept_solution(np.asarray(q, dtype=float), seed, had_previous_solution)
-            return self._last_solution
 
         def residual(q):
             return self.pose_likeness_residual(q, pose_target, seed=seed, weights=weights)
