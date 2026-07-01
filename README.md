@@ -72,7 +72,7 @@ python3 scripts/convert_urdf_local.py \
 
 ```bash
 source venv/bin/activate
-python3 scripts/generate_ik_dataset.py --input videos/sample.mp4
+python3 scripts/generate_ik_dataset.py --input videos/sample01.mp4
 ```
 
 Outputs `data/rl_poses.npz` with `target_obs (N, 18)` and `joint_angles (N, 14)`.
@@ -177,7 +177,7 @@ python3 scripts/smoke_test_openarm_ik.py
 
 ## Known Limitations
 
-- Policy trained on `sample.mp4` only; generalisation to other motions or body
+- Policy trained on `sample01.mp4` only; generalisation to other motions or body
   proportions is untested.
 - MediaPipe `pose_world` landmarks assume GHUM body proportions; per-person
   accuracy is untested without camera calibration.
@@ -185,3 +185,9 @@ python3 scripts/smoke_test_openarm_ik.py
   are trained on the sample video, which avoids extreme extensions.
 - No explicit inter-arm collision cost in the RL reward; the policy relies on the
   physics simulation to avoid self-collision passively.
+
+---
+
+## Credits
+
+- Training and demo video (`videos/sample.mp4`) sourced from [Pexels](https://www.pexels.com) under the [Pexels License](https://www.pexels.com/license/) (free for personal and commercial use, no attribution required).
